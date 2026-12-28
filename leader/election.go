@@ -790,11 +790,17 @@ func (le *LeaderElection) campaign() (won bool, retry time.Duration) {
 	// Asking first whether the votes are there to be had keeps a node that
 	// cannot win (cut off, or the only one to have lost sight of the leader)
 	// from driving up terms and tying up votes.
-	pre, _ := le.round(voteRequest{Kind: votePre})
+	pre, asked := le.round(voteRequest{Kind: votePre})
 	if !pre.won() {
 		wait := pre.wait()
 		if wait <= 0 {
 			wait = le.renewInterval() / 2
+		} else {
+			// It runs from when the voters answered, and the round goes on after that for
+			// as long as one of them is silent. A little is added for the way there, so
+			// that the next round does not come just too early.
+			margin := le.config.LeaderTimeout / 100
+			wait = max(wait-le.clock().since(asked), 0) + margin
 		}
 		return false, wait + le.standingDelay()
 	}
@@ -1330,7 +1336,10 @@ func (le *LeaderElection) ForgetNodeLocal(id gossip.NodeID) bool {
 	}
 	if le.cluster.GetNode(id) == nil {
 		le.cluster.ForgetNode(id) // it may have been heard of
-		return false              // not counted here — no decrement
+		// Dead for longer than NodeRetentionTime it is not in the node list any more, but
+		// still a member.
+		le.members.leave(id)
+		return false // not counted here — no decrement
 	}
 
 	before := le.baseline.Size()

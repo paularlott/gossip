@@ -146,6 +146,7 @@ change. If it changes in that moment, or the new node comes when there was no le
 more, too few are left that know the locks, and the wait is due. In a group of two in
 which both are needed the second is always the case; `ForgetNode` for the lost one ends
 the wait once the new node has been there for the election's `StabilityPeriod`.
+In a group that is [known to be fixed](#a-lost-node-of-a-fixed-group) there is no wait.
 
 This is the price of never granting a lock twice, and it is paid when more nodes
 are down or have restarted than the design tolerates: with three nodes, when one
@@ -195,14 +196,36 @@ The promise is that
 
 - both values are the same on every node;
 - no node with another ID joins. To grow, change the value on all nodes first;
-- a node that comes back under a new ID replaces the old one only after that has
-  left gracefully or was declared gone with `ForgetNode`.
+- a node with a new ID joins only in place of one that is lost for good.
 
 The leader does without the rule, and waits as described above, when any node that it
 hears from has known of more members, another value or none within the last `MaxTTL`
 and a tenth, and when `WriteReplicas` is set. What it cannot notice is a new ID that
 joins on the other side of a split; see
 [loss 3](#what-can-still-lose-a-lock).
+
+#### A lost node of a fixed group
+
+The node that takes the place of a lost one makes one member too many, and would turn the
+rule off. It is left out of the count as long as it has forgotten nothing: when it is the
+first process ever to run with its ID, and has not restarted since. So with two nodes that
+are both needed, one is lost, a blank one joins, and locks are back as soon as there is a
+leader.
+
+The library knows that an ID is new when it made it up itself (`Config.NodeID` empty). An
+application that makes up its own says so, in that one run only:
+
+```go
+config.NodeID = id
+config.NodeIDIsNew = createdJustNow // never when the ID was read back from storage
+```
+
+Saying it of an ID that has been in use can have a lock granted twice.
+
+The lost node goes on counting until it is declared gone with `ForgetNode`, and for
+`MaxTTL` and a tenth after that. Until then the wait is still due when the new node
+restarts, or another is replaced, in a group that has no node to spare. So forget the lost
+one once the new one is there. All nodes have to run a version from 0.33 on.
 
 ### Anti-entropy: catch-up and re-gossip
 
@@ -271,7 +294,11 @@ A lock can be granted a second time while its holder has it when
    moment before all have heard of the new node. A node that comes to match
    `MetadataCriteria` later joins at that moment, so set its metadata before it joins the
    cluster. Do not add a node while others are cut off, and give the group time to settle
-   after adding one.
+   after adding one. The same goes for replacing one in a fixed group: with two nodes that
+   are cut off from each other but both running, and a blank one added to each side, each
+   side has a leader and can grant the same lock. That makes four nodes with a
+   `MinClusterSize` of two, which is loss 2 as well. Make sure that a node is off before
+   you replace it.
 4. **`RecoveryTimeout` is set**, to less than `MaxTTL`, and runs out.
 5. **`WriteReplicas` is set below a majority**: the lock is lost with that many
    nodes, until gossip has spread it.

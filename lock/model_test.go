@@ -46,6 +46,9 @@ type modelNode struct {
 	group   *groupSize
 	members map[int]time.Duration // since when known
 	unknown map[int]bool          // heard of, without learning whether they are members
+	lost    bool                  // down for good, but not forgotten
+	first   bool                  // first life of this ID
+	roster  *roster
 }
 
 type modelPush struct {
@@ -82,11 +85,13 @@ type modelAsk struct {
 }
 
 type modelCase struct {
-	n, min int
-	most   int  // nodes there may be; min has to be above half of it
-	fixed  bool // ExpectedClusterSize is set to n
-	mixed  bool // some nodes have a lower minimum
-	unseen bool // nodes also join while others are cut off
+	n, min  int
+	most    int  // nodes there may be; min has to be above half of it
+	fixed   bool // ExpectedClusterSize is set to n
+	mixed   bool // some nodes have a lower minimum
+	unseen  bool // nodes also join while others are cut off
+	replace bool // a node that is down is lost and replaced by a blank one without being forgotten
+	two     bool // blank nodes join on both sides of a split
 }
 
 type model struct {
@@ -163,7 +168,25 @@ func (m *model) quorum(n *modelNode) int {
 	return max(n.min, m.baseline(n)/2+1, len(m.reach(n.i))/2+1)
 }
 
+// see has n take note of whom it knows of.
+func (m *model) see(n *modelNode, extra ...int) {
+	var members, unknown []gossip.NodeID
+	for i := range n.members {
+		members = append(members, m.ns[i].id)
+	}
+	for _, i := range extra {
+		members = append(members, m.ns[i].id)
+	}
+	for i := range n.unknown {
+		unknown = append(unknown, m.ns[i].id)
+	}
+	n.roster.look(members, unknown)
+}
+
+func nobody(gossip.NodeID) bool { return false }
+
 func (m *model) note(n *modelNode, extra ...int) {
+	m.see(n, extra...)
 	size := len(n.members)
 	for _, i := range extra {
 		if _, ok := n.members[i]; !ok {
@@ -174,6 +197,18 @@ func (m *model) note(n *modelNode, extra ...int) {
 }
 
 const modelKeep = modelTTL + modelTTL/10
+
+// know has two nodes that are in touch know of each other.
+func (m *model) know(a, b int) {
+	for _, x := range [][2]int{{a, b}, {b, a}} {
+		n := m.ns[x[0]]
+		if _, ok := n.members[x[1]]; !ok && !m.ns[x[1]].gone && !n.down && x[0] != x[1] {
+			n.members[x[1]] = m.now
+			delete(n.unknown, x[1])
+			m.note(n)
+		}
+	}
+}
 
 func (m *model) meet(a, b int) {
 	for _, x := range [][2]int{{a, b}, {b, a}} {
@@ -204,6 +239,7 @@ func (m *model) start(n *modelNode) {
 	n.inc++
 	n.term = 0
 	n.members, n.unknown = map[int]time.Duration{n.i: -modelSettle}, map[int]bool{}
+	n.roster, n.first = &roster{nowFn: m.clock}, n.life == 1
 	for _, i := range m.reach(n.i) { // an election starts with those it sees
 		n.members[i] = m.now - modelSettle*time.Duration(m.r.Intn(2))
 	}
@@ -283,6 +319,9 @@ func (m *model) elect() {
 	m.depose()
 	m.term++
 	n.term = m.term
+	for _, v := range voters {
+		m.know(n.i, v)
+	}
 	m.r.Shuffle(len(voters), func(a, b int) { voters[a], voters[b] = voters[b], voters[a] })
 	for k, v := range voters { // those who voted know of it, the others may not yet
 		if k < need || m.r.Intn(2) == 0 {
@@ -319,7 +358,8 @@ func (m *model) raise() {
 
 func (m *model) state(n *modelNode) modelAnswer {
 	size := n.group.effective(m.baseline(n))
-	st := modelAnswer{life: n.life, nodeState: nodeState{synced: n.synced, size: size, quorum: max(m.quorum(n), size/2+1), settled: true}}
+	m.see(n)
+	st := modelAnswer{life: n.life, nodeState: nodeState{first: n.first, tracks: true, seen: n.roster.list(modelKeep, nobody), synced: n.synced, size: size, quorum: max(m.quorum(n), size/2+1), settled: true}}
 	for i, since := range n.members {
 		st.members = append(st.members, m.ns[i].id)
 		st.settled = st.settled && m.now-since >= modelSettle
@@ -338,6 +378,7 @@ func (m *model) recover() {
 	l := m.ns[m.leader]
 	peers := m.reach(m.leader)
 	i := peers[m.r.Intn(len(peers))]
+	m.know(l.i, i)
 	for _, j := range peers { // the slow one's answer comes after all others
 		if i == m.slow && j != i && j != m.leader && m.rec.done[j].life != m.ns[j].life {
 			return
@@ -394,12 +435,20 @@ func (m *model) recover() {
 	r.missing, r.unknown = len(missing), len(unknown)
 	m.note(l)
 	r.bound(l.figures.list(modelKeep))
+	answered := map[gossip.NodeID]nodeState{}
+	for i, st := range m.rec.done {
+		answered[m.ns[i].id] = st.nodeState
+		l.roster.learn(modelKeep, st.seen)
+	}
+	r.count(answered, l.roster.list(modelKeep, nobody))
 	if !r.complete() {
 		return
 	}
 	switch {
 	case r.synced >= r.majority:
 		m.stats["majority"]++
+	case r.replaced() && r.synced < r.enough():
+		m.stats["replaced alone"]++
 	case r.synced == 0 && r.known():
 		m.stats["cold"]++
 		m.claims = map[string]*modelClaim{} // loss 1 again
@@ -450,6 +499,9 @@ func (m *model) apply(p modelPush) bool {
 	n := m.ns[p.to]
 	if n.down || p.life != n.life || p.term < n.term {
 		return false
+	}
+	if m.leader >= 0 {
+		m.know(m.leader, n.i)
 	}
 	n.figures.learn(modelKeep, p.fig)
 	n.tbl.applyAll(p.e)
@@ -522,6 +574,7 @@ func (m *model) catchUp() {
 		if done {
 			n.figures.learn(modelKeep, l.figures.list(modelKeep)...)
 			n.group.learn(l.group.effective(m.baseline(l)), m.baseline(n))
+			n.roster.learn(modelKeep, l.roster.list(modelKeep, nobody))
 			n.synced, n.term = true, max(n.term, office)
 			m.logf("n%d is synced", n.i)
 			return
@@ -545,11 +598,12 @@ func (m *model) change() {
 	}
 	members := 0
 	for _, x := range m.ns {
-		if !x.gone {
+		if !x.gone && !x.lost {
 			members++
 		}
 	}
 	switch x := m.r.Intn(10); {
+	case n.lost && x < 9:
 	case x < 5 || n.down && x < 7:
 		if !n.down {
 			m.stop(n)
@@ -560,17 +614,45 @@ func (m *model) change() {
 	case x < 7:
 		m.stop(n)
 		m.logf("n%d goes down", n.i)
+	case split && m.two && x < 9:
+		// a blank node on each side of the split, each in place of one on the other side
+		for side := range 2 {
+			var here []int
+			for i, o := range m.ns {
+				if !o.down && !o.gone && m.part[i] == side {
+					here = append(here, i)
+				}
+			}
+			if len(here) == 0 {
+				continue
+			}
+			nn := &modelNode{i: len(m.ns), id: gossip.NodeID(uuid.New()), min: m.minimum()}
+			m.ns = append(m.ns, nn)
+			m.part[nn.i] = side
+			m.start(nn)
+			m.stats["joins"]++
+			m.logf("n%d joins side %d", nn.i, side)
+		}
 	case split && !m.unseen: // see the README's loss 3
+	case m.replace && n.down && !n.lost && x < 9:
+		n.lost = true
+		nn := m.add(m.minimum())
+		m.stats["replaced"]++
+		m.logf("n%d is lost, n%d takes its place", n.i, nn.i)
 	case x < 9 && members < m.most:
 		n := m.add(m.minimum())
 		m.stats["joins"]++
 		m.logf("n%d joins", n.i)
-	case members > m.min && (n.down || (x == 9 && members > m.n)):
+	case n.lost || members > m.min && (n.down || (x == 9 && members > m.n)):
 		if !n.down {
 			m.stop(n)
 		}
+		wasLost := n.lost
 		n.gone = true
 		for _, o := range m.ns {
+			if !o.down {
+				m.see(o)
+			}
 			delete(o.members, n.i)
 			delete(o.unknown, n.i)
 			if !o.down {
@@ -579,7 +661,7 @@ func (m *model) change() {
 		}
 		m.stats["forgets"]++
 		m.logf("n%d is forgotten", n.i)
-		if m.r.Intn(2) == 0 {
+		if m.r.Intn(2) == 0 && !wasLost {
 			n := m.add(m.minimum())
 			m.stats["joins"]++
 			m.logf("n%d replaces it", n.i)
@@ -758,12 +840,39 @@ func TestModelOutsideTheContract(t *testing.T) {
 		{n: 5, min: 4, most: 7, unseen: true, fixed: true},
 		{n: 3, min: 3, most: 3, mixed: true, fixed: true},
 		{n: 5, min: 4, most: 5, mixed: true, fixed: true},
+		{n: 2, min: 2, most: 3, fixed: true, replace: true, unseen: true},
+		{n: 4, min: 3, most: 5, fixed: true, replace: true, unseen: true},
+		{n: 2, min: 2, most: 2, fixed: true, two: true},
+		{n: 4, min: 3, most: 4, fixed: true, two: true},
 	} {
 		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
 			t.Parallel()
 			for _, f := range modelRuns(t, tc) {
 				t.Log(f)
 			}
+		})
+	}
+}
+
+// Nodes are lost and blank ones take their place, without the lost ones being forgotten,
+// which come back in some cases, restart in others, and are replaced again.
+func TestModelReplacedNodes(t *testing.T) {
+	for _, tc := range []modelCase{
+		{n: 2, min: 2, most: 2},
+		{n: 3, min: 2, most: 3},
+		{n: 3, min: 3, most: 3},
+		{n: 4, min: 3, most: 4},
+		{n: 5, min: 3, most: 5},
+		{n: 5, min: 4, most: 5},
+		{n: 4, min: 3, most: 5}, // the promise is broken where all can see
+		{n: 5, min: 4, most: 7},
+		{n: 3, min: 3, most: 3, mixed: true},
+	} {
+		tc.fixed, tc.replace = true, true
+		t.Run(fmt.Sprintf("%d of at most %d nodes, minimum %d, mixed=%v", tc.n, tc.most, tc.min, tc.mixed), func(t *testing.T) {
+			t.Parallel()
+			bad := modelRuns(t, tc)
+			require.Empty(t, bad[:min(len(bad), 3)])
 		})
 	}
 }

@@ -104,3 +104,10 @@ func (le *LeaderElection) Members() (ids, unknown []gossip.NodeID, settled bool)
 	}
 	return ids, unknown, len(ids) <= le.baseline.Floor() || time.Since(newest) >= le.stability
 }
+
+// Outsider reports whether the node is known not to be eligible: it is in the node list
+// with its metadata, which does not match Config.MetadataCriteria.
+func (le *LeaderElection) Outsider(id gossip.NodeID) bool {
+	n := le.cluster.GetNode(id)
+	return n != nil && !le.eligible(n) && !slices.Contains(le.cluster.UnknownNodes(), id)
+}

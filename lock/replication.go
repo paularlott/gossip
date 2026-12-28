@@ -360,6 +360,8 @@ type nodeState struct {
 	unknown         []gossip.NodeID // that may be members
 	settled         bool
 	instance        uint64
+	first, tracks   bool
+	seen            []wireSeen
 }
 
 var errStateChanged = errors.New("lock: node started again while its state was read")
@@ -391,7 +393,7 @@ func (p *Pool) queryState(n *gossip.Node) (nodeState, error) {
 		}
 		if first {
 			instance, term = resp.Instance, resp.Term
-			st = nodeState{synced: true, serving: true, instance: instance}
+			st = nodeState{synced: true, serving: true, instance: instance, first: true, tracks: true}
 		}
 		if resp.Instance != instance {
 			return st, errStateChanged
@@ -400,9 +402,11 @@ func (p *Pool) queryState(n *gossip.Node) (nodeState, error) {
 		st.serving = st.serving && resp.Serving && resp.Term == term
 		st.size, st.quorum = resp.Size, resp.Quorum
 		st.members, st.unknown, st.settled = resp.Members, resp.Unknown, resp.Settled
+		st.first, st.tracks, st.seen = st.first && resp.First, st.tracks && resp.Tracks, resp.Seen
 		p.merge(resp.Entries)
 		if !resp.More {
 			p.figures.learn(p.figuresKept(), resp.Figures...)
+			p.learnRoster(resp)
 			return st, nil
 		}
 		req.From = resp.Next
@@ -414,8 +418,17 @@ func (p *Pool) queryStatus(n *gossip.Node) (st nodeState, err error) {
 	resp, err := p.queryPage(n, &stateQueryRequest{PoolName: p.config.Name, Figure: p.figures.current(), From: pageCursor{Bucket: tableBuckets}})
 	if err == nil {
 		p.figures.learn(p.figuresKept(), resp.Figures...)
+		p.learnRoster(resp)
 	}
-	return nodeState{size: resp.Size, quorum: resp.Quorum, members: resp.Members, unknown: resp.Unknown, settled: resp.Settled, instance: resp.Instance}, err
+	return nodeState{size: resp.Size, quorum: resp.Quorum, members: resp.Members, unknown: resp.Unknown, settled: resp.Settled,
+		instance: resp.Instance, first: resp.First, tracks: resp.Tracks, seen: resp.Seen}, err
+}
+
+// learnRoster takes over whom another node knows of. A version that does not keep a
+// roster says at least who the members are now.
+func (p *Pool) learnRoster(resp stateQueryResponse) {
+	p.roster.learn(p.figuresKept(), resp.Seen)
+	p.roster.see(resp.Members, resp.Unknown)
 }
 
 func (p *Pool) queryPage(n *gossip.Node, req *stateQueryRequest) (resp stateQueryResponse, err error) {
@@ -446,6 +459,10 @@ func (p *Pool) answerState(from pageCursor) *stateQueryResponse {
 	resp.Quorum = max(p.leadership.WriteQuorum(), resp.Size/2+1)
 	resp.Members, resp.Unknown, resp.Settled = p.members()
 	resp.Figures = p.figures.list(p.figuresKept())
+	resp.First, resp.Tracks = p.first, true
+	if p.fixedSize() > 0 {
+		resp.Seen = p.roster.list(p.figuresKept(), p.outsider)
+	}
 	return resp
 }
 
@@ -612,10 +629,11 @@ func (p *Pool) noteFigures(extra ...gossip.NodeID) {
 	for _, n := range p.replicationTargets() {
 		ids[n.ID] = true
 	}
-	members, _, _ := p.members()
+	members, unknown, _ := p.members()
 	for _, id := range append(members[:len(members):len(members)], extra...) {
 		ids[id] = true
 	}
+	p.roster.look(slices.Collect(maps.Keys(ids)), unknown)
 	p.figures.note(figure{
 		size:  max(len(ids), p.group.effective(p.leadership.BaselineSize())),
 		floor: p.writeFloor(),
@@ -734,6 +752,49 @@ type recovery struct {
 	largest int // the most nodes there can have been since a lock was granted that may still be held
 	floor   int // the fewest that hold any mutation acknowledged since then; zero if not certain
 	fixed   int // the size that the group was promised to have all that time; zero without a promise
+
+	tracked     bool // all that answered keep a roster
+	old         int  // nodes known of since then, but for those that have answered and run for the first time
+	oldSynced   int  // of those, the synced ones that have answered
+	firstSynced int  // synced ones that have answered and run for the first time
+}
+
+// count sets tracked and what follows it from the answers and from the IDs of all that were
+// or may have been members since a lock was granted that may still be held.
+func (r *recovery) count(answered map[gossip.NodeID]nodeState, seen []wireSeen) {
+	ids := make(map[gossip.NodeID]bool, len(seen))
+	for _, s := range seen {
+		ids[s.ID] = true
+	}
+	r.tracked, r.oldSynced, r.firstSynced = true, 0, 0
+	for id, st := range answered {
+		r.tracked = r.tracked && st.tracks
+		switch {
+		case st.first:
+			delete(ids, id)
+			if st.synced {
+				r.firstSynced++
+			}
+		default:
+			ids[id] = true
+			if st.synced {
+				r.oldSynced++
+			}
+		}
+	}
+	r.old = len(ids)
+}
+
+// replaced reports whether the group is a fixed one, but for nodes that are here for the
+// first time, and enough of the others are synced to know every lock. See known.
+func (r recovery) replaced() bool {
+	if !r.tracked || r.fixed == 0 || r.floor == 0 || r.old > r.fixed {
+		return false
+	}
+	// A synced node may be taken for one of the group though it runs for the first time, as
+	// they all do before any has restarted, for as long as there is room for it.
+	members := min(r.firstSynced, r.fixed-r.old)
+	return r.oldSynced+members > max(r.fixed-r.floor, 0)
 }
 
 // bound sets largest, floor and fixed, from the figures known and from who has been heard
@@ -768,6 +829,15 @@ func (r recovery) enough() int {
 //     Nobody can work out for himself that a group is fixed: a node may have joined
 //     others while these here were cut off, and be one of those given the mutation.
 //     So it takes the operator's word, and no sign that it does not hold.
+//   - The same without those that run for the first time under their ID and have
+//     answered, as a blank node does that takes the place of a lost one. Such a node has
+//     every mutation that it was ever given, synced or not. If it has not been given
+//     one, then all of the floor nodes that were are among the others, and of these
+//     there are no more than fixed. If it is synced it may be counted as one of the
+//     group instead, but then in both numbers: it may have become synced before the
+//     mutation, and the node it replaces may not be gone but cut off, and be one of the
+//     floor. The others are counted by ID, with all that anybody
+//     here has known in that time, and those that have started again are among them.
 //   - Every node that is there has, a majority of the group, and none of them is
 //     synced. This is a cluster started from nothing. A majority has forgotten,
 //     so nothing can be missed that was not lost already.
@@ -779,7 +849,7 @@ func (r recovery) enough() int {
 //     missing may be the last to have a lock.
 func (r recovery) known() bool {
 	switch {
-	case r.answered >= r.majority && r.synced >= r.enough():
+	case r.answered >= r.majority && (r.synced >= r.enough() || r.replaced()):
 		return true
 	case r.unanswered > 0 || r.answered < r.majority:
 		return false
@@ -852,7 +922,7 @@ func (p *Pool) recoverState(term uint64) {
 	lastStatus := started
 
 	for p.stillLeading(term) {
-		own := nodeState{synced: p.synced.Load(), size: p.group.effective(p.leadership.BaselineSize())}
+		own := nodeState{synced: p.synced.Load(), size: p.group.effective(p.leadership.BaselineSize()), first: p.first, tracks: true}
 		own.members, own.unknown, own.settled = p.members()
 		answered[self] = own
 		targets := p.replicationTargets()
@@ -915,6 +985,7 @@ func (p *Pool) recoverState(term uint64) {
 		r.missing, r.unknown = len(missing), len(unknown)
 		p.noteFigures()
 		r.bound(p.figures.list(p.figuresKept()))
+		r.count(answered, p.roster.list(p.figuresKept(), p.outsider))
 		waited := time.Since(started).Round(time.Millisecond)
 		if r.complete() {
 			log := p.cluster.Logger().With("pool", p.config.Name).With("waited", waited.String())

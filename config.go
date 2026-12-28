@@ -14,6 +14,7 @@ import (
 
 type Config struct {
 	NodeID             string   // NodeID is the unique identifier for the node in the cluster, "" to generate a new one
+	NodeIDIsNew        bool     // NodeIDIsNew says that no process has ever run with NodeID before: set it only in the run that made up the ID, never when it was read back from where it is kept. A lock.Pool then knows that this node has forgotten nothing. Not needed with NodeID ""
 	BindAddr           string   // BindAddr is the address and port to bind to or the path for http transports
 	AdvertiseAddr      string   // Advertised address and port or URL for the node
 	ApplicationVersion string   // ApplicationVersion is the version of the application, used for compatibility checks

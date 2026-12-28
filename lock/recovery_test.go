@@ -89,6 +89,17 @@ func TestRecoveryComplete(t *testing.T) {
 		{"three of four needed, two synced, but nobody promised that there are four", recovery{size: 4, majority: 3, answered: 3, synced: 2, missing: 1, largest: 4, floor: 3}, false},
 		{"a larger group promised than ever seen", recovery{size: 4, majority: 3, answered: 3, synced: 2, missing: 1, largest: 4, floor: 3, fixed: 5}, false},
 		{"three of three needed, one synced", recovery{size: 3, majority: 3, answered: 3, synced: 1, largest: 3, floor: 3, fixed: 3}, true},
+		{"one of two replaced", recovery{size: 2, majority: 2, answered: 2, synced: 1, missing: 1, largest: 3, floor: 2, fixed: 2, tracked: true, old: 2, oldSynced: 1}, true},
+		{"the same, but the new one has restarted", recovery{size: 2, majority: 2, answered: 2, synced: 1, missing: 1, largest: 3, floor: 2, fixed: 2, tracked: true, old: 3, oldSynced: 1}, false},
+		{"the same, but one alone may have written", recovery{size: 2, majority: 2, answered: 2, synced: 1, missing: 1, largest: 3, floor: 1, fixed: 2, tracked: true, old: 2, oldSynced: 1}, false},
+		{"the same, but nobody promised that there are two", recovery{size: 2, majority: 2, answered: 2, synced: 1, missing: 1, largest: 3, floor: 2, tracked: true, old: 2, oldSynced: 1}, false},
+		{"the same, but an older version has answered", recovery{size: 2, majority: 2, answered: 2, synced: 1, missing: 1, largest: 3, floor: 2, fixed: 2, old: 2, oldSynced: 1}, false},
+		{"the same, but only the new one is synced", recovery{size: 2, majority: 2, answered: 2, synced: 1, missing: 1, largest: 3, floor: 2, fixed: 2, tracked: true, old: 2}, false},
+		{"the same, but only one has answered", recovery{size: 2, majority: 2, answered: 1, synced: 1, missing: 1, largest: 3, floor: 2, fixed: 2, tracked: true, old: 2, oldSynced: 1}, false},
+		{"the same, but all run for the first time", recovery{size: 2, majority: 2, answered: 2, synced: 1, missing: 1, largest: 3, floor: 2, fixed: 2, tracked: true, old: 1, firstSynced: 1}, true},
+		{"four, one replaced and that one synced, which is one too many to count", recovery{size: 4, majority: 3, answered: 3, synced: 2, missing: 2, largest: 5, floor: 3, fixed: 4, tracked: true, old: 4, oldSynced: 1, firstSynced: 1}, false},
+		{"one of four replaced", recovery{size: 4, majority: 3, answered: 3, synced: 2, missing: 2, largest: 5, floor: 3, fixed: 4, tracked: true, old: 4, oldSynced: 2}, true},
+		{"the same, but another has restarted", recovery{size: 4, majority: 3, answered: 3, synced: 1, missing: 2, largest: 5, floor: 3, fixed: 4, tracked: true, old: 4, oldSynced: 1}, false},
 	} {
 		if tc.r.ownFigure == 0 {
 			tc.r.ownFigure = tc.r.majority

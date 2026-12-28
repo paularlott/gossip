@@ -210,6 +210,9 @@ func (r *registry) handleReplicaPush(sender *gossip.Node, packet *gossip.Packet)
 	}
 
 	p.figures.learn(p.figuresKept(), req.Figure)
+	if sender != nil {
+		p.roster.see([]gossip.NodeID{sender.ID}, nil)
+	}
 	p.merge(req.Entries)
 	p.hurryCatchUp()
 	return &replicaAck{Applied: true}, nil

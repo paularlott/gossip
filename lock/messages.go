@@ -272,4 +272,12 @@ type stateQueryResponse struct {
 	Settled bool            `msgpack:"d,omitempty" json:"d,omitempty"`
 	// Unknown are those that may belong to it as well.
 	Unknown []gossip.NodeID `msgpack:"u,omitempty" json:"u,omitempty"`
+
+	// First means that no pool of this name ever ran before under the node's ID, so that
+	// this one has forgotten nothing. Seen are the nodes that were or may have been
+	// members lately, see roster; Tracks says that the node keeps that. Versions before
+	// 0.33 leave all three out.
+	First  bool       `msgpack:"y,omitempty" json:"y,omitempty"`
+	Seen   []wireSeen `msgpack:"w,omitempty" json:"w,omitempty"`
+	Tracks bool       `msgpack:"k,omitempty" json:"k,omitempty"`
 }

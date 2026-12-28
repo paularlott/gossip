@@ -132,10 +132,10 @@ type Config struct {
 	// nodes there are, and an operator who sets it promises that:
 	//
 	//   - It is the same on every node, and so is MinClusterSize.
-	//   - No node with another ID joins. To grow, change the value on all nodes
+	//   - No other node with another ID joins. To grow, change the value on all nodes
 	//     first (SetClusterSize, or a restart).
-	//   - A node that comes back under a new ID replaces its old one only once
-	//     that has left, or was declared gone with ForgetNode.
+	//   - A node with a new ID takes the place only of one that is lost for good. Declare
+	//     that one gone with ForgetNode; see also gossip.Config.NodeIDIsNew.
 	//
 	// Nodes that find more members than this, or different values, do without. But
 	// a node with a new ID that joins one side of a split is not known on the

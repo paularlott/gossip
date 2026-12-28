@@ -36,6 +36,7 @@ type Cluster struct {
 	nodes               *nodeList
 	localNode           *Node
 	incarnation         uint64
+	nodeIDIsNew         bool // see NodeIDIsNew
 	handlers            *handlerRegistry
 	broadcastQueue      chan *broadcastQItem
 	gossipEventHandlers *EventHandlers[GossipHandler]
@@ -111,6 +112,7 @@ func NewCluster(config *Config) (*Cluster, error) {
 
 	var u uuid.UUID
 	var err error
+	nodeIDIsNew := config.NodeID == "" || config.NodeIDIsNew
 
 	// If Node ID is given in the config, use it
 	if config.NodeID != "" {
@@ -133,6 +135,7 @@ func NewCluster(config *Config) (*Cluster, error) {
 		shutdownContext:     ctx,
 		msgHistory:          newMessageHistory(config),
 		localNode:           newNodeWithTags(NodeID(u), config.AdvertiseAddr, config.Tags),
+		nodeIDIsNew:         nodeIDIsNew,
 		incarnation:         newIncarnation(time.Now()),
 		handlers:            newHandlerRegistry(),
 		broadcastQueue:      make(chan *broadcastQItem, config.SendQueueSize),
@@ -1053,6 +1056,10 @@ func newIncarnation(now time.Time) uint64 {
 // clock was not set back in between, so a higher number does mean a later start
 // while a lower one proves nothing.
 func (c *Cluster) Incarnation() uint64 { return c.incarnation }
+
+// NodeIDIsNew reports whether this is the first run of any process with this node's ID:
+// it was generated for this cluster, or Config.NodeIDIsNew says so.
+func (c *Cluster) NodeIDIsNew() bool { return c.nodeIDIsNew }
 
 // MaxPacketSize returns Config.TCPMaxPacketSize, the largest message that can be
 // exchanged, for protocols that split what does not fit. Zero means that there

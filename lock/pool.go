@@ -139,6 +139,8 @@ type Pool struct {
 	instance   uint64        // see stateQueryResponse.Instance
 	group      groupSize
 	figures    figures
+	roster     roster
+	first      bool // see isFirst
 
 	pushes pushQueues
 
@@ -196,6 +198,7 @@ func NewPool(cluster *gossip.Cluster, leadership Leadership, config *Config) *Po
 	}
 
 	p.registry = getOrCreateRegistry(cluster)
+	p.first = isFirst(cluster, config.Name) // before anybody can ask
 	p.registry.registerPool(config.Name, p)
 
 	// Free a dead holder's locks promptly rather than waiting out their TTL.
