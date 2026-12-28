@@ -496,20 +496,6 @@ func (nl *nodeList) getDeadCount() int {
 	return int(nl.deadCount.Load())
 }
 
-// forAllInState executes a function for all nodes in the specified states
-// The callback function can return false to stop iteration
-func (nl *nodeList) forAllInStates(states []NodeState, cb func(*Node) bool) {
-	// Get cached nodes for these states
-	nodes := nl.getCachedNodesInStates(states)
-
-	// Iterate through cached results
-	for _, node := range nodes {
-		if !cb(node) {
-			return
-		}
-	}
-}
-
 func (nl *nodeList) getAllInStates(states []NodeState) []*Node {
 	return nl.getCachedNodesInStates(states)
 }

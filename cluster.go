@@ -26,30 +26,28 @@ const (
 )
 
 type Cluster struct {
-	config               *Config
-	logger               logger.Logger
-	shutdownContext      context.Context
-	cancelFunc           context.CancelFunc
-	shutdownWg           sync.WaitGroup
-	msgHistory           *messageHistory
-	transport            Transport
-	nodes                *nodeList
-	localNode            *Node
-	incarnation          uint64
-	handlers             *handlerRegistry
-	broadcastQueue       chan *broadcastQItem
-	metadataGossipTicker *time.Ticker
-	stateGossipTicker    *time.Ticker
-	gossipEventHandlers  *EventHandlers[GossipHandler]
-	gossipTicker         *time.Ticker
-	gossipInterval       time.Duration
-	broadcastQItemPool   sync.Pool
-	seedPeers            []string
-	lastPeerRecovery     time.Time
-	peerRecoveryTicker   *time.Ticker
-	healthMonitor        *HealthMonitor
-	joinQueue            chan *joinRequest
-	peerRecoveryMu       sync.RWMutex
+	config              *Config
+	logger              logger.Logger
+	shutdownContext     context.Context
+	cancelFunc          context.CancelFunc
+	shutdownWg          sync.WaitGroup
+	msgHistory          *messageHistory
+	transport           Transport
+	nodes               *nodeList
+	localNode           *Node
+	incarnation         uint64
+	handlers            *handlerRegistry
+	broadcastQueue      chan *broadcastQItem
+	gossipEventHandlers *EventHandlers[GossipHandler]
+	gossipTicker        *time.Ticker
+	gossipInterval      time.Duration
+	broadcastQItemPool  sync.Pool
+	seedPeers           []string
+	lastPeerRecovery    time.Time
+	peerRecoveryTicker  *time.Ticker
+	healthMonitor       *HealthMonitor
+	joinQueue           chan *joinRequest
+	peerRecoveryMu      sync.RWMutex
 
 	// forgotten holds the nodes ForgetNode dropped, with when, so that second-hand reports of them (state
 	// exchange, join replies) do not bring them back while other nodes still remember them; the node itself

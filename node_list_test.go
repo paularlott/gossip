@@ -146,15 +146,6 @@ func TestNodeListQueries(t *testing.T) {
 		assert.Len(t, nl.getAll(), len(aliveAndLocal)+len(suspect)+len(dead))
 		assert.Equal(t, len(nl.getAll()), c.NumNodes())
 	})
-
-	t.Run("for all in states stops when asked", func(t *testing.T) {
-		count := 0
-		nl.forAllInStates([]NodeState{NodeAlive}, func(*Node) bool { count++; return true })
-		assert.Equal(t, len(aliveAndLocal), count)
-		count = 0
-		nl.forAllInStates([]NodeState{NodeAlive}, func(*Node) bool { count++; return count < 3 })
-		assert.Equal(t, 3, count)
-	})
 }
 
 // The lists by state are cached; every change to the nodes is seen by the next call.

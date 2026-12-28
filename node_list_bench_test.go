@@ -101,18 +101,6 @@ func BenchmarkNodeListGetAllInStates(b *testing.B) {
 	}
 }
 
-func BenchmarkNodeListForAllInStates(b *testing.B) {
-	c, _ := populateCluster(b, 10000)
-	nl := c.nodes
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		nl.forAllInStates([]NodeState{NodeAlive}, func(*Node) bool {
-			return true
-		})
-	}
-}
-
 func BenchmarkNodeListStateCounters(b *testing.B) {
 	c, _ := populateCluster(b, 1000)
 	nl := c.nodes

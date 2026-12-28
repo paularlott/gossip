@@ -87,12 +87,6 @@ type Store struct {
 	snapshotting atomic.Bool
 	lastSaveNano atomic.Int64
 	saveWG       sync.WaitGroup
-
-	// clockTimer advances the baseline's stability/dwell windows — the one
-	// genuinely time-based rule — as a scheduled one-shot re-armed after
-	// every Observe, never a periodic tick. retryTimer re-runs a failed
-	// catch-up with capped backoff. Both are stopped in Close.
-	clockTimer *time.Timer
 }
 
 // NewStore creates a store on the given cluster, scoped to membership.

@@ -303,20 +303,6 @@ func (t *table) entryCount() int {
 	return len(t.entries)
 }
 
-// tombstoneCount reports live tombstones (diagnostics).
-func (t *table) tombstoneCount() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	n := 0
-	for _, e := range t.entries {
-		if e.Tombstone {
-			n++
-		}
-	}
-	return n
-}
-
 // snapshot exports the current view — live entries and unexpired tombstones —
 // for a full-sync exchange. It omits exactly what reap would remove.
 func (t *table) snapshot() []*Entry {
