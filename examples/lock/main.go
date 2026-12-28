@@ -30,7 +30,7 @@ func main() {
 	peersArg := flag.String("peers", "", "Comma separated list of peers")
 	nodeID := flag.String("node-id", "", "Node ID (optional)")
 	minNodes := flag.Int("min-nodes", 2, "MinClusterSize for quorum")
-	writeReplicas := flag.Int("w", 2, "WriteReplicas (W): nodes that must hold a mutation before ack")
+	writeReplicas := flag.Int("w", 0, "WriteReplicas (W): nodes that must hold a mutation before ack (0 = a majority)")
 	flag.Parse()
 
 	var peers []string

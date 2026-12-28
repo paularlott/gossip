@@ -85,6 +85,21 @@ type faults struct {
 
 func (f faults) zero() bool { return f == faults{} }
 
+// loses reports whether requests to the peer, or from it, may go unanswered.
+func (f faults) loses() bool { return f.blockTo || f.blockFrom || f.drop > 0 || f.dropReply > 0 }
+
+// typeKey selects the packets of one type to one peer.
+type typeKey struct {
+	to  gossip.NodeID
+	typ gossip.MessageType
+}
+
+// typeFaults replaces, for one type of packet, what is configured for the peer.
+type typeFaults struct {
+	drop               bool
+	delayMin, delayMax time.Duration
+}
+
 // Transport wraps a gossip.Transport and injects faults. It implements
 // gossip.Transport, gossip.ContextTransport and the stream methods.
 type Transport struct {
@@ -99,6 +114,10 @@ type Transport struct {
 	mu      sync.Mutex
 	rng     *rand.Rand
 	peers   map[gossip.NodeID]*faults
+	types   map[typeKey]typeFaults
+	refused map[typeKey]int
+	parted  map[gossip.NodeID]time.Time // when what may lose a request to or from the peer was last taken away
+	cutTill time.Time                   // the same of the cut
 	streams map[*faultStream]struct{}
 	ctx     context.Context // the transport's lifetime, set by Start
 }
@@ -112,6 +131,9 @@ func New(inner gossip.Transport, seed int64) *Transport {
 		ch:      make(chan *gossip.Packet, 256),
 		rng:     rand.New(rand.NewPCG(uint64(seed), 0x9e3779b97f4a7c15)),
 		peers:   make(map[gossip.NodeID]*faults),
+		types:   make(map[typeKey]typeFaults),
+		refused: make(map[typeKey]int),
+		parted:  make(map[gossip.NodeID]time.Time),
 		streams: make(map[*faultStream]struct{}),
 		ctx:     context.Background(),
 	}
@@ -181,7 +203,11 @@ func (t *Transport) update(id gossip.NodeID, fn func(f *faults) (abort bool)) {
 	if f == nil {
 		f = &faults{}
 	}
+	lost := f.loses()
 	abort := fn(f)
+	if lost {
+		t.parted[id] = time.Now()
+	}
 	if f.zero() {
 		delete(t.peers, id)
 	} else {
@@ -204,6 +230,23 @@ func (t *Transport) get(id gossip.NodeID) faults {
 	return faults{}
 }
 
+// getFor returns the faults for a packet of one type to the peer.
+func (t *Transport) getFor(id gossip.NodeID, typ gossip.MessageType) faults {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var f faults
+	if p := t.peers[id]; p != nil {
+		f = *p
+	}
+	if tf, ok := t.types[typeKey{id, typ}]; ok {
+		f.delayMin, f.delayMax = tf.delayMin, tf.delayMax
+		if tf.drop {
+			f.drop = 1
+		}
+	}
+	return f
+}
+
 // Cut silences the node both ways, like a crashed process that announced
 // nothing: every send fails, nothing is delivered inbound and open streams
 // are aborted. The cluster keeps running and believes it is healthy.
@@ -216,7 +259,13 @@ func (t *Transport) Cut() {
 }
 
 // Uncut ends Cut.
-func (t *Transport) Uncut() { t.cut.Store(false) }
+func (t *Transport) Uncut() {
+	if t.cut.Swap(false) {
+		t.mu.Lock()
+		t.cutTill = time.Now()
+		t.mu.Unlock()
+	}
+}
 
 // IsCut reports whether the node is cut.
 func (t *Transport) IsCut() bool { return t.cut.Load() }
@@ -284,13 +333,56 @@ func (t *Transport) Duplicate(to gossip.NodeID, p float64) {
 	t.update(to, func(f *faults) bool { f.dup = clamp(p); return false })
 }
 
-// Heal clears every fault on this node: the cut, all blocks, delays, drop,
-// reply drop and duplicate rates.
-func (t *Transport) Heal() {
-	t.cut.Store(false)
+// DelayType is Delay for packets of one type only, in place of the peer's own
+// delay: nothing keeps packets on different connections in order, so one kind
+// can be late while another is not.
+func (t *Transport) DelayType(to gossip.NodeID, typ gossip.MessageType, min, max time.Duration) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.types[typeKey{to, typ}] = typeFaults{delayMin: min, delayMax: max}
+}
+
+// DropType drops every packet of one type to the peer, like DropRate(to, 1).
+func (t *Transport) DropType(to gossip.NodeID, typ gossip.MessageType) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.types[typeKey{to, typ}] = typeFaults{drop: true}
+}
+
+// Heal clears every fault on this node: the cut, all blocks, delays, drop,
+// reply drop and duplicate rates, and those for single types.
+func (t *Transport) Heal() {
+	t.Uncut()
+	t.mu.Lock()
+	for id, f := range t.peers {
+		if f.loses() {
+			t.parted[id] = time.Now()
+		}
+	}
 	clear(t.peers)
+	clear(t.types)
 	t.mu.Unlock()
+}
+
+// MayLose returns what is configured on this node that a request to or from the peer may
+// have gone unanswered for at any time since then: a cut, a block or a drop rate, or one
+// of them that was "lifted" meanwhile. It is empty if there is nothing. Delays do not
+// count, nor what is configured for single types.
+func (t *Transport) MayLose(peer gossip.NodeID, since time.Time) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f := t.peers[peer]
+	switch {
+	case t.cut.Load():
+		return "cut"
+	case f != nil && (f.blockTo || f.blockFrom):
+		return "blocked"
+	case f != nil && f.loses():
+		return "drops"
+	case t.cutTill.After(since) || t.parted[peer].After(since):
+		return "lifted"
+	}
+	return ""
 }
 
 func clamp(p float64) float64 { return min(max(p, 0), 1) }
@@ -375,11 +467,11 @@ func (t *Transport) peer(node *gossip.Node) gossip.NodeID {
 // ErrBlocked) comes wrapped in a *net.OpError whose Op is "dial", which is how callers tell a request that certainly was
 // not delivered from one that may have been. A dropped request (ErrDropped) is a loss in transit, which the sender cannot
 // tell from a lost reply.
-func (t *Transport) admit(ctx context.Context, to gossip.NodeID) error {
+func (t *Transport) admit(ctx context.Context, to gossip.NodeID, typ gossip.MessageType) error {
 	if err := t.outbound(to); err != nil {
-		return notSent(err)
+		return t.refuse(to, typ, err)
 	}
-	f := t.get(to)
+	f := t.getFor(to, typ)
 	if t.roll(f.drop) {
 		return ErrDropped
 	}
@@ -387,9 +479,25 @@ func (t *Transport) admit(ctx context.Context, to gossip.NodeID) error {
 		return err
 	}
 	if err := t.outbound(to); err != nil { // blocked while it waited
-		return notSent(err)
+		return t.refuse(to, typ, err)
 	}
 	return nil
+}
+
+func (t *Transport) refuse(to gossip.NodeID, typ gossip.MessageType, err error) error {
+	t.mu.Lock()
+	t.refused[typeKey{to, typ}]++
+	t.mu.Unlock()
+	return notSent(err)
+}
+
+// Refused returns how many requests (and stream opens) of one type to the peer failed because the node was cut or the
+// peer blocked. A request is made some time after the operation it belongs to began, maybe even after that has ended:
+// a test that heals the network and relies on it having been lost has to see it counted here first.
+func (t *Transport) Refused(to gossip.NodeID, typ gossip.MessageType) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.refused[typeKey{to, typ}]
 }
 
 // notSent wraps the error of a request that never left this node as a failed dial.
@@ -406,7 +514,7 @@ func (t *Transport) Send(tt gossip.TransportType, node *gossip.Node, packet *gos
 	if err := t.outbound(to); err != nil {
 		return err
 	}
-	f := t.get(to)
+	f := t.getFor(to, packet.MessageType)
 	if t.roll(f.drop) {
 		return nil
 	}
@@ -474,7 +582,7 @@ func clonePacket(p *gossip.Packet) *gossip.Packet {
 
 func (t *Transport) SendWithReply(node *gossip.Node, packet *gossip.Packet) (*gossip.Packet, error) {
 	to := t.peer(node)
-	if err := t.admit(t.lifetime(), to); err != nil {
+	if err := t.admit(t.lifetime(), to, packet.MessageType); err != nil {
 		return nil, err
 	}
 	reply, err := t.inner.SendWithReply(node, packet)
@@ -497,7 +605,7 @@ func (t *Transport) maybeDropReply(to gossip.NodeID, reply *gossip.Packet, err e
 // checked before the exchange starts.
 func (t *Transport) SendWithReplyContext(ctx context.Context, node *gossip.Node, packet *gossip.Packet) (*gossip.Packet, error) {
 	to := t.peer(node)
-	if err := t.admit(ctx, to); err != nil {
+	if err := t.admit(ctx, to, packet.MessageType); err != nil {
 		return nil, err
 	}
 	if t.ictx != nil {
@@ -568,7 +676,7 @@ func (t *Transport) OpenStream(ctx context.Context, node *gossip.Node, packet *g
 		return nil, gossip.ErrStreamsUnsupported
 	}
 	to := t.peer(node)
-	if err := t.admit(ctx, to); err != nil {
+	if err := t.admit(ctx, to, packet.MessageType); err != nil {
 		return nil, err
 	}
 	rc, err := t.stream.OpenStream(ctx, node, packet)

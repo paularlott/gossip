@@ -233,6 +233,17 @@ func (nl *nodeList) get(nodeID NodeID) *Node {
 
 // UpdateState updates the state of a node using a local timestamp
 func (nl *nodeList) updateState(nodeID NodeID, newState NodeState) bool {
+	return nl.changeState(nodeID, newState, 0)
+}
+
+// updateStateIfUnchanged is updateState for what was learnt about the node while
+// it was in the state it has had since the given time. It does nothing if the
+// state has changed after that.
+func (nl *nodeList) updateStateIfUnchanged(nodeID NodeID, newState NodeState, since hlc.Timestamp) bool {
+	return nl.changeState(nodeID, newState, since)
+}
+
+func (nl *nodeList) changeState(nodeID NodeID, newState NodeState, since hlc.Timestamp) bool {
 	shard := nl.getShard(nodeID)
 
 	shard.mutex.Lock()
@@ -243,8 +254,13 @@ func (nl *nodeList) updateState(nodeID NodeID, newState NodeState) bool {
 	}
 
 	node.mu.Lock()
+	if since != 0 && node.observedStateTime != since {
+		node.mu.Unlock()
+		shard.mutex.Unlock()
+		return false
+	}
 	oldState := node.observedState
-	if oldState == newState {
+	if oldState == newState || !node.noteLeavingLocked(newState) {
 		node.mu.Unlock()
 		shard.mutex.Unlock()
 		return true
@@ -266,7 +282,8 @@ func (nl *nodeList) updateState(nodeID NodeID, newState NodeState) bool {
 
 // updateStateWithTimestamp updates a node's state with a supplied timestamp.
 // The update is rejected if the timestamp is not newer than the current state timestamp.
-func (nl *nodeList) updateStateWithTimestamp(nodeID NodeID, newState NodeState, ts hlc.Timestamp) bool {
+// left is what goes with it, whether the node had left by then and not come back.
+func (nl *nodeList) updateStateWithTimestamp(nodeID NodeID, newState NodeState, ts hlc.Timestamp, left bool) bool {
 	shard := nl.getShard(nodeID)
 
 	shard.mutex.Lock()
@@ -279,7 +296,7 @@ func (nl *nodeList) updateStateWithTimestamp(nodeID NodeID, newState NodeState, 
 	node.mu.Lock()
 	oldState := node.observedState
 	oldTS := node.observedStateTime
-	if !ts.After(oldTS) {
+	if !ts.After(oldTS) || !node.noteLeavingLocked(newState) {
 		node.mu.Unlock()
 		shard.mutex.Unlock()
 		return false
@@ -287,6 +304,7 @@ func (nl *nodeList) updateStateWithTimestamp(nodeID NodeID, newState NodeState, 
 
 	node.observedState = newState
 	node.observedStateTime = ts
+	node.left = left || newState == NodeLeaving
 	node.mu.Unlock()
 	shard.mutex.Unlock()
 

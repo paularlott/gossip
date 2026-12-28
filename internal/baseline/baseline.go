@@ -10,7 +10,7 @@ import (
 // Package baseline provides the adaptive cluster-size tracker that quorum and
 // write-bar calculations are measured against. It is shared by the leader
 // package (election quorum) and the kv package (write water mark), so the
-// growth and shrinkage rules — and their split-safety argument — live in
+// growth and shrinkage rules, and what they do not cover, live in
 // exactly one place.
 //
 // Tracker maintains the cluster size that quorum is calculated against.
@@ -180,11 +180,12 @@ func (b *Tracker) Observe(nodes []*gossip.Node, now time.Time) {
 	// Shrinkage: follow the observed count down, but only one node at a time and
 	// only after a long dwell.
 	//
-	// Restricting the step to exactly one missing node is what keeps this
-	// split-safe. Both sides of a partition could only shrink if each saw its own
-	// baseline minus one, needing A = B = N-1 with A+B = N, which solves only at
-	// N=2 where MinClusterSize already blocks both sides. Any larger shortfall is
-	// left alone because it cannot be distinguished from a partition of that size.
+	// Restricting the step to exactly one missing node keeps the two sides of one
+	// partition from both shrinking: each would have to see its own baseline minus
+	// one, needing A = B = N-1 with A+B = N, which solves only at N=2. It does not
+	// cover a different partition later on, with the missing node alive on the
+	// other side; only a constant floor does. Any larger shortfall is left alone
+	// because it cannot be distinguished from a partition of that size.
 	if b.autoShrink && count == b.baseline-1 && count >= b.floor && steady >= b.shrinkDwell {
 		b.baseline = count
 		// The count now equals the baseline, so this cannot immediately fire

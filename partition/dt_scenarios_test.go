@@ -13,13 +13,14 @@ import (
 	"time"
 )
 
-// dtStartCluster starts every node and waits until all are ready and every partition has one owner.
+// dtStartCluster starts every node and waits until all are ready and every partition is with the node it stays with, so
+// that a test can pick an owner (ownerOf) and rely on it.
 func dtStartCluster(t *testing.T, o dtOpts) *dtCluster {
 	t.Helper()
 	c := dtNewCluster(t, o)
 	c.startAll()
 	c.awaitReady(30 * time.Second)
-	c.awaitOwners(30 * time.Second)
+	c.awaitSettledOwners(30 * time.Second)
 	return c
 }
 
@@ -286,12 +287,17 @@ func TestDTOwnerSetPendingFailsAfterFollowersStored(t *testing.T) {
 				return errors.New("dtStore: disk full")
 			})
 
+			refused := func(f int) int { return c.nodes[o].ft.Refused(c.nodes[f].id, partWriteMsg) }
+			before := map[int]int{}
+			for _, f := range rest {
+				before[f] = refused(f)
+			}
 			op := c.increment(o, p, dtKey(p, 1))
 			var id string
 			select {
 			case id = <-fired:
 			default:
-				t.Fatal("the owner's SetPending of the write was never called")
+				t.Fatalf("the owner's SetPending of the write was never called; the write returned %s (%v)", op.res, op.err)
 			}
 			dtRequire(t, id == op.id, "the failed SetPending was for %s, the write is %s", id, op.id)
 			dtRequire(t, op.res == dtUnknown, "write whose owner SetPending failed returned %s (%v), want unknown", op.res, op.err)
@@ -301,6 +307,14 @@ func TestDTOwnerSetPendingFailsAfterFollowersStored(t *testing.T) {
 			_, s := c.node(o)
 			st, err := s.State(p)
 			dtRequire(t, err == nil && st.Committed.Seq == 1, "the owner committed the write (or lost one): %+v, %v", st, err)
+
+			if !tc.delivered {
+				// The owner does not wait for its sends once its own store has failed. Healed too early, the network
+				// would still carry them, and a takeover could rightly commit the write.
+				for _, f := range rest {
+					c.await(10*time.Second, "the write to a follower to be lost", func() bool { return refused(f) > before[f] })
+				}
+			}
 
 			// A takeover settles it. Followers that hold it commit it, on every node; otherwise nobody does.
 			c.settle()
@@ -447,6 +461,7 @@ func TestDTReturnWithOldPending(t *testing.T) {
 
 	// Second act: the others have not moved on when the owner returns (nothing else is written). Whether its pending write
 	// is adopted by a takeover or overwritten, every node must end up the same.
+	c.awaitSettledOwners(dtLiveness)
 	o2 := c.ownerOf(2)
 	dtRequire(t, o2 >= 0, "no single owner of 2")
 	fired = c.cutAfterPending(o2, 2)
@@ -594,7 +609,7 @@ func TestDTLostDiskOwnerWithAckedWriteOnlyPendingElsewhere(t *testing.T) {
 	}
 	c.startAll()
 	c.awaitReady(30 * time.Second)
-	c.awaitOwners(30 * time.Second)
+	c.awaitSettledOwners(30 * time.Second)
 	o := c.ownerOf(p)
 	dtRequire(t, o >= 0, "no single owner of %d", p)
 	oIdx.Store(int32(o))

@@ -654,15 +654,16 @@ func (c *dtCluster) closeAll() {
 	wg.Wait()
 }
 
-// dtFreeAddr returns a localhost address whose TCP and UDP ports are both free.
+// dtFreeAddr returns a localhost address whose TCP and UDP ports are both free. It is below the ports the system gives to
+// outgoing connections: one of those could take a node's port while the node is down.
 func dtFreeAddr(t testing.TB) string {
 	t.Helper()
 	for range 100 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.Intn(12000))
+		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		addr := ln.Addr().String()
 		udp, err := net.ListenPacket("udp", addr)
 		ln.Close()
 		if err != nil {
@@ -804,6 +805,42 @@ func (c *dtCluster) awaitOwners(limit time.Duration, nodes ...int) {
 			}
 		}
 		return true
+	})
+}
+
+// awaitSettledOwners waits until ownership has come to rest with every node up: each partition is owned by its preferred
+// (rank 0) node, as all of them know, every node counts all the others as candidates, and none of that has changed for
+// dtOwnerTimeout. An owner that merely was the first to take over will do for awaitOwners, but it hands the partition
+// over as soon as the preferred node asks for it, which may be in the middle of what a test does with it.
+func (c *dtCluster) awaitSettledOwners(limit time.Duration) {
+	c.t.Helper()
+	epochs := make([]Epoch, c.parts)
+	var since time.Time
+	c.await(limit, "every partition to rest with its preferred node", func() bool {
+		same := true
+		for p := range epochs {
+			want := c.rankOrder(p)[0]
+			for i := range c.nodes {
+				m, _ := c.node(i)
+				if m == nil || len(m.candidates()) != len(c.nodes) || m.IsOwner(p) != (i == want) {
+					since = time.Time{}
+					return false
+				}
+				if o, ok := m.Owner(p); !ok || c.idx(o) != want {
+					since = time.Time{}
+					return false
+				}
+				if i == want {
+					e, _ := m.leadingEpoch(p)
+					same = same && e == epochs[p]
+					epochs[p] = e
+				}
+			}
+		}
+		if !same || since.IsZero() {
+			since = time.Now()
+		}
+		return time.Since(since) >= dtOwnerTimeout
 	})
 }
 

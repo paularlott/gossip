@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -17,15 +18,16 @@ import (
 	"github.com/paularlott/gossip/partition"
 )
 
-// freeAddr returns a localhost address whose TCP and UDP ports are both free.
+// freeAddr returns a localhost address whose TCP and UDP ports are both free. It is below the ports the system gives to
+// outgoing connections: one of those could take a node's port while the node is down.
 func freeAddr(t *testing.T) string {
 	t.Helper()
 	for range 100 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.Intn(12000))
+		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		addr := ln.Addr().String()
 		udp, err := net.ListenPacket("udp", addr)
 		ln.Close()
 		if err != nil {
@@ -99,6 +101,25 @@ func (n *testNode) put(t *testing.T, key, val string) {
 	}
 }
 
+// putNodeDown is put while a node is down. Then every write needs both of the others, and one that the second did not
+// store, because it was about to take the partition over or is still catching up, has an unknown outcome (504, see
+// partition.ErrUnknown). Writing the same value again is what a client does about that, and is harmless here.
+func (n *testNode) putNodeDown(t *testing.T, key, val string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		code, body := n.do("PUT", "/kv/"+key, val)
+		switch {
+		case code == http.StatusNoContent:
+			return
+		case (code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout) && time.Now().Before(deadline):
+			time.Sleep(50 * time.Millisecond)
+		default:
+			t.Fatalf("PUT %s via %s: %d %s", key, n.cfg.NodeID, code, body)
+		}
+	}
+}
+
 // etag makes a request that must succeed and returns the ETag header of its answer.
 func (n *testNode) etag(t *testing.T, method, path, body string) string {
 	t.Helper()
@@ -165,7 +186,7 @@ func TestThreeNodesKillRestartWipe(t *testing.T) {
 		nodes[i] = &testNode{cfg: serverConfig{
 			NodeID:      fmt.Sprintf("00000000-0000-4000-8000-00000000000%d", i+1),
 			Bind:        addrs[i],
-			HTTPAddr:    "127.0.0.1:0",
+			HTTPAddr:    freeAddr(t),
 			Peers:       addrs,
 			ClusterSize: 3,
 			Partitions:  parts,
@@ -299,10 +320,10 @@ func TestThreeNodesKillRestartWipe(t *testing.T) {
 	nodes[2].kill()
 	for i := 30; i < 60; i++ {
 		k, v := fmt.Sprintf("key%d", i), fmt.Sprintf("v%d-while-down", i)
-		nodes[i%2].put(t, k, v)
+		nodes[i%2].putNodeDown(t, k, v)
 		want[k] = v
 	}
-	nodes[0].put(t, "key1", "rewritten-while-down")
+	nodes[0].putNodeDown(t, "key1", "rewritten-while-down")
 	want["key1"] = "rewritten-while-down"
 	check(nodes[0], nodes[1])
 	// A consistent read still works with a majority up, after the partitions of the killed node moved.
@@ -323,7 +344,7 @@ func TestThreeNodesKillRestartWipe(t *testing.T) {
 	if err := os.RemoveAll(nodes[1].cfg.DataDir); err != nil {
 		t.Fatal(err)
 	}
-	nodes[0].put(t, "key2", "rewritten-while-wiped")
+	nodes[0].putNodeDown(t, "key2", "rewritten-while-wiped")
 	want["key2"] = "rewritten-while-wiped"
 	nodes[1].start(t, false, false)
 	if nodes[1].srv.store.Intact() {

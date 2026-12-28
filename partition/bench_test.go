@@ -67,14 +67,15 @@ type benchOptions struct {
 	workers    int           // gossip.Config.NumIncomingWorkers of every node (0: the library's default)
 }
 
+// benchFreeAddr is freeAddr for a benchmark.
 func benchFreeAddr(tb testing.TB) string {
 	tb.Helper()
 	for range 100 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(12000))
+		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			tb.Fatal(err)
+			continue
 		}
-		addr := ln.Addr().String()
 		udp, err := net.ListenPacket("udp", addr)
 		ln.Close()
 		if err != nil {
@@ -192,6 +193,16 @@ func (bc *benchCluster) waitOwners(limit time.Duration, live ...*benchNode) {
 	}
 }
 
+// ownedByFirst returns a partition that the first node owns. Now and then chance gives it none.
+func (bc *benchCluster) ownedByFirst(b *testing.B) int {
+	b.Helper()
+	owned := bc.ownedBy(bc.nodes[0])
+	if len(owned) == 0 {
+		b.Skip("the first node owns no partition this time")
+	}
+	return owned[0]
+}
+
 // ownedBy returns the partitions node n owns.
 func (bc *benchCluster) ownedBy(n *benchNode) []int {
 	var out []int
@@ -303,7 +314,7 @@ func benchConcurrent(b *testing.B, bc *benchCluster, writers int, onePartition b
 // throughput of a single partition written sequentially: 1e9 / ns-per-op.
 func BenchmarkPartitionWriteLatency(b *testing.B) {
 	bc := benchNewCluster(b, benchOptions{size: 3, parts: 16, heartbeat: 100 * time.Millisecond})
-	p := bc.ownedBy(bc.nodes[0])[0]
+	p := bc.ownedByFirst(b)
 	b.Run("owner", func(b *testing.B) { benchSequential(b, bc.nodes[0], p) })
 	b.Run("non-owner", func(b *testing.B) { benchSequential(b, bc.nodes[1], p) })
 }
@@ -330,7 +341,7 @@ func BenchmarkPartitionWriteConcurrent(b *testing.B) {
 // followers, a write on another node is that plus the request to the owner.
 func BenchmarkPartitionNetworkDelay(b *testing.B) {
 	bc := benchNewCluster(b, benchOptions{size: 3, parts: 16, heartbeat: 100 * time.Millisecond})
-	p := bc.ownedBy(bc.nodes[0])[0]
+	p := bc.ownedByFirst(b)
 	for _, d := range []time.Duration{0, time.Millisecond, 5 * time.Millisecond} {
 		b.Run(fmt.Sprintf("delay=%s", d), func(b *testing.B) {
 			bc.delay(d)
@@ -348,7 +359,7 @@ func BenchmarkPartitionClusterSize(b *testing.B) {
 	for _, size := range []int{3, 5} {
 		b.Run(fmt.Sprintf("nodes=%d", size), func(b *testing.B) {
 			bc := benchNewCluster(b, benchOptions{size: size, parts: 16, heartbeat: 100 * time.Millisecond})
-			p := bc.ownedBy(bc.nodes[0])[0]
+			p := bc.ownedByFirst(b)
 			b.Run("owner", func(b *testing.B) { benchSequential(b, bc.nodes[0], p) })
 			b.Run("non-owner", func(b *testing.B) { benchSequential(b, bc.nodes[1], p) })
 			b.Run("spread/writers=64", func(b *testing.B) { benchConcurrent(b, bc, 64, false) })
@@ -381,7 +392,7 @@ func BenchmarkPartitionStoreCost(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			bc := benchNewCluster(b, o)
-			p := bc.ownedBy(bc.nodes[0])[0]
+			p := bc.ownedByFirst(b)
 			b.Run("owner", func(b *testing.B) { benchSequential(b, bc.nodes[0], p) })
 			b.Run("spread/writers=64", func(b *testing.B) { benchConcurrent(b, bc, 64, false) })
 		})
@@ -587,7 +598,7 @@ func benchReadConcurrent(b *testing.B, bc *benchCluster, readers int) {
 // share confirmation rounds ("rounds/read" is how many rounds the owners ran per read).
 func BenchmarkPartitionRead(b *testing.B) {
 	bc := benchNewCluster(b, benchOptions{size: 3, parts: 16, heartbeat: 100 * time.Millisecond})
-	p := bc.ownedBy(bc.nodes[0])[0]
+	p := bc.ownedByFirst(b)
 	b.Run("owner", func(b *testing.B) { benchReadSequential(b, bc.nodes[0], p) })
 	b.Run("non-owner", func(b *testing.B) { benchReadSequential(b, bc.nodes[1], p) })
 	b.Run("delay=1ms/owner", func(b *testing.B) {

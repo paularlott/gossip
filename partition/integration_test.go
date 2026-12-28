@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"testing"
@@ -13,15 +14,16 @@ import (
 	"github.com/paularlott/logger"
 )
 
-// freeAddr returns a localhost address whose TCP and UDP ports are both free.
+// freeAddr returns a localhost address whose TCP and UDP ports are both free. It is below the ports the system
+// gives to outgoing connections: one of those could take a node's port while the node is down.
 func freeAddr(t *testing.T) string {
 	t.Helper()
 	for range 100 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(12000))
+		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		addr := ln.Addr().String()
 		udp, err := net.ListenPacket("udp", addr)
 		ln.Close()
 		if err != nil {

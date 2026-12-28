@@ -62,9 +62,10 @@ type Config struct {
 
 	// ShrinkDwell is how long the group must sit at exactly one member below
 	// the water mark before the mark follows it down. This lets a group
-	// shrink without operator involvement while remaining split-safe (see
-	// the baseline tracker). Any larger loss is left alone: it cannot be told apart from
-	// a partition of that size. Zero derives it as 4 x
+	// shrink without operator involvement. Of the two sides of one partition at
+	// most one can do that; it is no guarantee against a different partition
+	// later (see the baseline tracker). Any larger loss is left alone: it cannot
+	// be told apart from a partition of that size. Zero derives it as 4 x
 	// Cluster.DeadNodeTimeout(). Set AutoShrinkDisabled to turn it off.
 	ShrinkDwell time.Duration
 

@@ -316,7 +316,7 @@ func TestManyWritersWithTwoIncomingWorkers(t *testing.T) {
 	}
 	bc := benchNewCluster(t, benchOptions{size: 3, parts: 16, heartbeat: 100 * time.Millisecond, workers: 2})
 	const writers, each = 64, 6
-	hot := bc.ownedBy(bc.nodes[0])[0]
+	hot := 0 // any will do; a given node may own none of them
 	for _, phase := range []string{"spread", "one partition"} {
 		var wg sync.WaitGroup
 		var failed, done atomic.Int64

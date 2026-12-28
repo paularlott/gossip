@@ -14,6 +14,7 @@ func TestReservedMessageTypesLedger(t *testing.T) {
 		// leader
 		{"LeaderHeartbeatMsg", LeaderHeartbeatMsg},
 		{"LeaderForgetMessage", LeaderForgetMessage},
+		{"LeaderVoteMsg", LeaderVoteMsg},
 
 		// lock
 		{"LockAcquireMsg", LockAcquireMsg},
@@ -23,6 +24,7 @@ func TestReservedMessageTypesLedger(t *testing.T) {
 		{"LockReplicaPushMsg", LockReplicaPushMsg},
 		{"LockReplicaGossipMsg", LockReplicaGossipMsg},
 		{"LockStateQueryMsg", LockStateQueryMsg},
+		{"LockCancelMsg", LockCancelMsg},
 
 		// kv
 		{"KVWritePushMsg", KVWritePushMsg},

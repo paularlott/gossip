@@ -80,7 +80,11 @@ defensible reasons:
 - **A silent loss (crash or partition) never lowers the bar directly.** The
   mark follows down only when exactly one member is missing and it has stayed
   missing for `ShrinkDwell` (default 4 × DeadNodeTimeout) — one step at a
-  time, which is what keeps it split-safe. A larger loss is indistinguishable
+  time, so of the two sides of one partition at most one can follow it down.
+  This is not a guarantee against split histories: a member that was cut off
+  rather than gone, and is on the other side of a different partition later, can
+  leave both sides with enough members to write, and so can a partition within
+  `StabilityPeriod` of the group growing. A larger loss is indistinguishable
   from a partition of that size, so the mark holds and the store refuses
   writes (`ErrWriteQuorum`) rather than silently splitting its history.
   Shrinking past such a loss needs graceful drains or `Store.Forget`.

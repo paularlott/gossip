@@ -3,6 +3,8 @@ package gossip
 import (
 	"fmt"
 	"math"
+
+	"github.com/paularlott/gossip/hlc"
 )
 
 func (c *Cluster) registerSystemHandlers() {
@@ -37,7 +39,6 @@ func (c *Cluster) handleJoin(sender *Node, packet *Packet) (interface{}, error) 
 		accepted = false
 		rejectReason = fmt.Sprintf("incompatible application version: %s", joinMsg.ApplicationVersion)
 	} else if sender == nil {
-		c.remembered(joinMsg.ID) // it joined us itself: no longer forgotten
 		// Check add the peer to our list of known peers unless it already exists
 		node = newNodeWithTags(joinMsg.ID, joinMsg.AdvertiseAddr, joinMsg.Tags)
 		node.ProtocolVersion = joinMsg.ProtocolVersion
@@ -48,6 +49,7 @@ func (c *Cluster) handleJoin(sender *Node, packet *Packet) (interface{}, error) 
 
 		// Known after all (added since the sender was looked up): its join says where it is.
 		existing := c.nodes.addIfNotExists(node)
+		c.remembered(joinMsg.ID) // it joined us itself: no longer forgotten
 		if existing != node {
 			c.learnAddress(existing, joinMsg.AdvertiseAddr)
 		}
@@ -113,6 +115,7 @@ func (c *Cluster) handleNodeLeave(sender *Node, packet *Packet) error {
 	c.logger.Trace("handleNodeLeave", "sender_id", sender.ID.String())
 
 	// Update the node's state to leaving
+	sender.saidLeaving(hlc.Timestamp(packet.MessageID))
 	if c.nodes.updateState(sender.ID, NodeLeaving) {
 		c.logger.Debug("node is leaving the cluster", "nodeId", sender.ID.String())
 	}
@@ -141,14 +144,9 @@ func (c *Cluster) handlePushPullState(sender *Node, packet *Packet) (interface{}
 
 	var localStates []exchangeNodeState
 	for _, n := range nodes {
-		state, stateTS := n.GetStateSnapshot()
-		localStates = append(localStates, exchangeNodeState{
-			ID:             n.ID,
-			AdvertiseAddr:  n.AdvertisedAddr(),
-			State:          state,
-			StateTimestamp: stateTS,
-		})
+		localStates = append(localStates, n.exchangeState())
 	}
+	c.fitStates(localStates)
 
 	return &localStates, nil
 }
@@ -171,8 +169,12 @@ func (c *Cluster) handleMetadataUpdate(sender *Node, packet *Packet) error {
 		c.nodes.notifyMetadataChanged(sender)
 	}
 
+	sent := hlc.Timestamp(packet.MessageID)
+	if metadataUpdate.NodeState == NodeLeaving {
+		sender.saidLeaving(sent)
+	}
 	senderState := sender.GetObservedState()
-	if metadataUpdate.NodeState != senderState {
+	if metadataUpdate.NodeState != senderState && !sender.saidBeforeLeaving(sent) {
 		c.logger.Debug("updating node state via metadata", "node_id", sender.ID.String(), "old_state", senderState, "new_state", metadataUpdate.NodeState)
 		c.nodes.updateState(sender.ID, metadataUpdate.NodeState)
 	}
@@ -216,5 +218,6 @@ func (c *Cluster) handlePing(sender *Node, packet *Packet) (interface{}, error) 
 		Metadata:          c.localNode.metadata.GetAll(),
 		KeyWindow:         c.keyWindow(),
 		Caps:              c.capabilities(),
+		Incarnation:       c.incarnation,
 	}, nil
 }

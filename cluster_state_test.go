@@ -363,3 +363,211 @@ func TestJoinReplyFromDeadPeerRevivesIt(t *testing.T) {
 		}
 	}
 }
+
+// What a node knows of one it has never been in touch with comes from others: the
+// metadata once that is suspect or dead, whether it had left, or only that it exists.
+func TestNodesOnlyHeardOf(t *testing.T) {
+	zone := func(c *Cluster, id NodeID) string {
+		n := c.nodes.get(id)
+		require.NotNil(t, n)
+		return n.Metadata.GetString("zone")
+	}
+	// tell has from report to c all it knows of the node.
+	tell := func(from, c *Cluster, id NodeID) {
+		n := from.nodes.get(id)
+		require.NotNil(t, n)
+		s := n.exchangeState()
+		var got exchangeNodeState
+		raw, err := c.config.MsgCodec.Marshal(&s)
+		require.NoError(t, err)
+		require.NoError(t, c.config.MsgCodec.Unmarshal(raw, &got))
+		c.combineStates([]exchangeNodeState{got})
+	}
+	met := func(c *Cluster, metadata bool) NodeID {
+		n := newNode(NodeID(uuid.New()), "127.0.0.1:9001")
+		if metadata {
+			n.metadata.update(map[string]interface{}{"zone": "z"}, hlc.Now(), false)
+		}
+		c.nodes.addOrUpdate(n)
+		return n.ID
+	}
+
+	knows, hears := newUnitCluster(t), newUnitCluster(t)
+	id := met(knows, true)
+	require.Empty(t, knows.UnknownNodes())
+	tell(knows, hears, id)
+	require.Equal(t, []NodeID{id}, hears.UnknownNodes(), "alive, and out of this node's reach")
+	knows.nodes.updateState(id, NodeSuspect)
+	knows.nodes.updateState(id, NodeDead)
+	tell(knows, hears, id)
+	require.Empty(t, hears.UnknownNodes())
+	require.Equal(t, "z", zone(hears, id))
+
+	// Passed on by one that knows it only in this way.
+	third := newUnitCluster(t)
+	tell(hears, third, id)
+	require.Equal(t, "z", zone(third, id))
+
+	// The latest counts, whether it is hearsay or from the node itself.
+	id = met(knows, true)
+	knows.nodes.updateState(id, NodeDead)
+	gap := newNode(id, "127.0.0.1:9001")
+	hears.nodes.addOrUpdate(gap)
+	require.Equal(t, []NodeID{id}, hears.UnknownNodes())
+	tell(knows, hears, id)
+	require.Equal(t, "z", zone(hears, id))
+	require.True(t, gap.metadata.update(map[string]interface{}{"zone": "own"}, hlc.Now(), false))
+	tell(knows, hears, id)
+	require.Equal(t, "own", zone(hears, id))
+	knows.nodes.get(id).metadata.update(map[string]interface{}{"zone": "later"}, hlc.Now(), false)
+	tell(knows, hears, id)
+	require.Equal(t, "later", zone(hears, id))
+
+	// Nobody knows it, as when an older version tells of it.
+	id = met(knows, false)
+	knows.nodes.updateState(id, NodeDead)
+	tell(knows, hears, id)
+	require.Equal(t, []NodeID{id}, hears.UnknownNodes())
+	require.True(t, hears.ForgetNode(id))
+	require.Empty(t, hears.UnknownNodes())
+
+	// One that has left does not count, also when that is long ago and it is held dead.
+	id = met(knows, false)
+	tell(knows, hears, id)
+	knows.nodes.updateState(id, NodeLeaving)
+	tell(knows, hears, id)
+	require.Empty(t, hears.UnknownNodes())
+	knows.nodes.updateState(id, NodeDead)
+	late := newUnitCluster(t)
+	tell(knows, late, id)
+	require.Empty(t, late.UnknownNodes())
+	require.True(t, late.nodes.get(id).HasLeft())
+	known := newUnitCluster(t)
+	known.nodes.addOrUpdate(newNode(id, "127.0.0.1:9001"))
+	known.nodes.updateStateWithTimestamp(id, NodeSuspect, hlc.FromTime(time.Now().Add(-time.Minute)), false)
+	known.nodes.get(id).observedStateTime = hlc.FromTime(time.Now().Add(-time.Minute))
+	tell(knows, known, id)
+	require.True(t, known.nodes.get(id).HasLeft(), "the announcement had not reached this one")
+
+	// Heard of, never met, and forgotten.
+	id = met(knows, true)
+	tell(knows, hears, id)
+	require.False(t, hears.ForgetNode(id), "it was not there to remove")
+	require.Empty(t, hears.UnknownNodes())
+	tell(knows, hears, id)
+	require.Empty(t, hears.UnknownNodes(), "back by hearsay")
+}
+
+// A node leaves, comes back and crashes. One node saw only the first, another also the
+// rest. Whoever hears of it from both, in whichever order, knows that it has not left:
+// also when the first gets round to holding it dead only after it has crashed.
+func TestNodeThatLeftCameBackAndCrashed(t *testing.T) {
+	id := NodeID(uuid.New())
+	ago := func(d time.Duration) hlc.Timestamp { return hlc.FromTime(time.Now().Add(-d)) }
+	sawLeaving, sawAll := newUnitCluster(t), newUnitCluster(t)
+	for _, c := range []*Cluster{sawLeaving, sawAll} {
+		c.nodes.addOrUpdate(newNode(id, "127.0.0.1:9001"))
+		c.nodes.get(id).observedStateTime = ago(time.Hour)
+		require.True(t, c.nodes.updateStateWithTimestamp(id, NodeLeaving, ago(50*time.Second), true))
+	}
+	require.True(t, sawAll.nodes.updateStateWithTimestamp(id, NodeAlive, ago(45*time.Second), false))
+	require.True(t, sawAll.nodes.updateStateWithTimestamp(id, NodeDead, ago(30*time.Second), false))
+	crashed := sawAll.nodes.get(id).GetObservedStateTime()
+
+	tell := func(from, to *Cluster) { to.combineStates([]exchangeNodeState{from.nodes.get(id).exchangeState()}) }
+	is := func(c *Cluster, state NodeState, left bool) {
+		t.Helper()
+		require.Equal(t, state, c.nodes.get(id).GetObservedState())
+		require.Equal(t, left, c.nodes.get(id).HasLeft())
+	}
+	early := newUnitCluster(t)
+	tell(sawLeaving, early)
+	is(early, NodeLeaving, true)
+
+	sawLeaving.cleanupNodes()
+	is(sawLeaving, NodeDead, true)
+	tell(sawLeaving, early)
+	is(early, NodeDead, true)
+
+	leavingFirst, leavingLast := newUnitCluster(t), newUnitCluster(t)
+	tell(sawLeaving, leavingFirst)
+	is(leavingFirst, NodeDead, true)
+	tell(sawAll, leavingFirst)
+	tell(sawAll, leavingLast)
+	tell(sawLeaving, leavingLast)
+	tell(sawLeaving, sawAll)
+	tell(sawAll, sawLeaving)
+	tell(sawAll, early)
+	for _, c := range []*Cluster{leavingFirst, leavingLast, sawAll, sawLeaving, early} {
+		is(c, NodeDead, false)
+		require.Equal(t, crashed, c.nodes.get(id).GetObservedStateTime())
+		require.Equal(t, []NodeID{id}, c.UnknownNodes())
+	}
+
+	// The other way round: it was held dead, was back, and has left since.
+	require.True(t, sawAll.nodes.updateState(id, NodeAlive))
+	require.True(t, sawAll.nodes.updateState(id, NodeLeaving))
+	require.True(t, sawAll.nodes.updateState(id, NodeDead))
+	tell(sawAll, leavingFirst)
+	is(leavingFirst, NodeDead, true)
+	require.Empty(t, leavingFirst.UnknownNodes())
+}
+
+// A node changes its zone, and one that has the old one is out of its reach by then. It
+// learns the new one from others, whether the node is alive or dead.
+func TestNewerMetadataFromOthers(t *testing.T) {
+	for _, state := range []NodeState{NodeAlive, NodeSuspect, NodeDead} {
+		id := NodeID(uuid.New())
+		outdated, recent, late := newUnitCluster(t), newUnitCluster(t), newUnitCluster(t)
+		for i, c := range []*Cluster{outdated, recent} {
+			n := newNode(id, "127.0.0.1:9001")
+			n.metadata.update(map[string]interface{}{"zone": []string{"", "z"}[i]}, hlc.Now(), false)
+			c.nodes.addOrUpdate(n)
+			c.nodes.updateState(id, state)
+		}
+		changed := 0
+		outdated.HandleNodeMetadataChangeFunc(func(*Node) { changed++ })
+		tell := func(from, to *Cluster) { to.combineStates([]exchangeNodeState{from.nodes.get(id).exchangeState()}) }
+		tell(outdated, recent)
+		tell(recent, outdated)
+		tell(recent, outdated)
+		late.nodes.addOrUpdate(newNode(id, "127.0.0.1:9001"))
+		tell(recent, late)
+		for _, c := range []*Cluster{outdated, recent, late} {
+			require.Equal(t, "z", c.nodes.get(id).Metadata.GetString("zone"), state.String())
+		}
+		require.Equal(t, 1, changed)
+	}
+}
+
+// Nodes with new IDs keep coming, and nobody asks for UnknownNodes. Those that are met
+// after they were heard of are not kept as such, the others not for ever.
+func TestNodesHeardOfAreNotKept(t *testing.T) {
+	c := newUnitCluster(t)
+	heard := func() int {
+		c.forgottenMu.Lock()
+		defer c.forgottenMu.Unlock()
+		return len(c.unmet)
+	}
+	hear := func() NodeID {
+		id := NodeID(uuid.New())
+		c.combineStates([]exchangeNodeState{{ID: id, AdvertiseAddr: "127.0.0.1:9001", State: NodeAlive, StateTimestamp: hlc.Now()}})
+		return id
+	}
+	for range 100 {
+		id := hear()
+		require.Equal(t, 1, heard())
+		_, err := c.handleJoin(nil, requestPacket(t, c, nodeJoinMsg, id, joinMessage{ID: id, AdvertiseAddr: "127.0.0.1:9001", State: NodeAlive, ProtocolVersion: PROTOCOL_VERSION}))
+		require.NoError(t, err)
+		require.Zero(t, heard())
+		c.nodes.remove(id)
+	}
+	old, listed := hear(), hear()
+	hear()
+	c.nodes.addIfNotExists(newNode(listed, "127.0.0.1:9001"))
+	c.forgottenMu.Lock()
+	c.unmet[old] = time.Now().Add(-2 * c.config.NodeRetentionTime)
+	c.forgottenMu.Unlock()
+	c.cleanupNodes()
+	require.Equal(t, 1, heard())
+}

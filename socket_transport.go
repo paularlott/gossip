@@ -29,6 +29,11 @@ type SocketTransport struct {
 	pool          *connPool       // idle request/response and one-way connections per peer
 	ctx           context.Context // the transport's lifetime (Start): ending it aborts dials and exchanges in flight
 
+	// accepted are the connections peers have opened, closed at shutdown: peers keep them for later requests, which a
+	// stopped node could only leave unanswered. Nil once shut down.
+	acceptedMu sync.Mutex
+	accepted   map[net.Conn]struct{}
+
 	// keys is the encryption keyring (nil without encryption), replaced whole by setEncryptionKeys. It is built from
 	// the config on first use when the cluster has not set it.
 	keys     atomic.Pointer[keyring]
@@ -98,6 +103,7 @@ func NewSocketTransport(config *Config) *SocketTransport {
 		config:        config,
 		logger:        lgr,
 		packetChannel: make(chan *Packet, config.IncomingPacketQueueDepth),
+		accepted:      make(map[net.Conn]struct{}),
 		resolver:      config.Resolver,
 		udpBufferPool: sync.Pool{
 			New: func() interface{} {
@@ -165,7 +171,7 @@ func (st *SocketTransport) Start(ctx context.Context, wg *sync.WaitGroup) error 
 
 	wg.Add(1)
 	go func() {
-		<-ctx.Done()
+		st.pool.run(ctx)
 		st.shutdown(wg)
 	}()
 
@@ -201,6 +207,12 @@ func (st *SocketTransport) shutdown(wg *sync.WaitGroup) {
 		st.udpListener.Close()
 	}
 	st.pool.closeAll()
+	st.acceptedMu.Lock()
+	for conn := range st.accepted {
+		conn.Close()
+	}
+	st.accepted = nil
+	st.acceptedMu.Unlock()
 
 	// packetChannel is deliberately NOT closed.
 	//
@@ -306,7 +318,7 @@ func (st *SocketTransport) bound(ctx context.Context) (context.Context, context.
 func (st *SocketTransport) replyConn(ctx context.Context, node *Node) (net.Conn, string, int, error) {
 	if err := st.ensureNodeAddressResolved(node); err == nil {
 		addr := node.GetAddress()
-		key := addr.String()
+		key := poolKey(ctx, addr)
 		for {
 			conn, uses := st.pool.get(key)
 			if conn == nil {
@@ -326,8 +338,16 @@ func (st *SocketTransport) replyConn(ctx context.Context, node *Node) (net.Conn,
 	if err != nil {
 		return nil, "", 0, err
 	}
-	addr := node.GetAddress()
-	return conn, addr.String(), 0, nil
+	return conn, poolKey(ctx, node.GetAddress()), 0, nil
+}
+
+// poolKey is where the pool keeps connections to addr for requests made with ctx: dedicated ones are kept apart, so
+// that other requests cannot use them up.
+func poolKey(ctx context.Context, addr Address) string {
+	if dedicatedConnection(ctx) {
+		return addr.String() + " dedicated"
+	}
+	return addr.String()
 }
 
 // roundTrip writes a request and reads its reply, within TCPDeadline and ctx: a ctx that ends meanwhile interrupts
@@ -447,8 +467,32 @@ func (st *SocketTransport) tcpListen(ctx context.Context, wg *sync.WaitGroup) {
 			continue
 		}
 
-		go st.packetToQueue(conn, ctx)
+		if !st.track(conn) {
+			conn.Close()
+			return
+		}
+		go func() {
+			defer st.untrack(conn)
+			st.packetToQueue(conn, ctx)
+		}()
 	}
+}
+
+// track notes an accepted connection for shutdown to close, unless that has already run.
+func (st *SocketTransport) track(conn net.Conn) bool {
+	st.acceptedMu.Lock()
+	defer st.acceptedMu.Unlock()
+	if st.accepted == nil {
+		return false
+	}
+	st.accepted[conn] = struct{}{}
+	return true
+}
+
+func (st *SocketTransport) untrack(conn net.Conn) {
+	st.acceptedMu.Lock()
+	defer st.acceptedMu.Unlock()
+	delete(st.accepted, conn)
 }
 
 func (st *SocketTransport) udpListen(ctx context.Context, wg *sync.WaitGroup) {
@@ -505,7 +549,7 @@ func (st *SocketTransport) packetToQueue(conn net.Conn, ctx context.Context) {
 		packet, flags, n, err := st.readPacketFlags(conn, timeout)
 		if err != nil {
 			// EOF or an idle timeout between requests is the normal end of a reused connection.
-			if first || n > 0 {
+			if (first || n > 0) && ctx.Err() == nil {
 				st.logger.WithError(err).Warn("failed to read packet")
 			}
 			conn.Close()

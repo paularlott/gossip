@@ -500,6 +500,41 @@ func TestDelaySpreadsPackets(t *testing.T) {
 	}
 }
 
+// Faults for one type of packet leave the others to the same peer alone.
+func TestFaultsForOneType(t *testing.T) {
+	f := newFixture(t, 3)
+	n0, n1, n2 := f.nodes[0], f.nodes[1], f.nodes[2]
+
+	n0.ft.DropType(n1.id, msgEcho)
+	if err := mustFail(t, n0, n1, 2*time.Second); !errors.Is(err, faultnet.ErrDropped) {
+		t.Fatalf("request of a dropped type failed with %v", err)
+	}
+	mustEcho(t, n0, n2)
+	mustEcho(t, n1, n0)
+	send(n0, n1, 1)
+	eventually(t, 5*time.Second, "a packet of another type", func() bool { return n1.count.Load() == 1 })
+
+	const min = 400 * time.Millisecond
+	n0.ft.DelayType(n1.id, msgEcho, min, min)
+	start := time.Now()
+	mustEcho(t, n0, n1)
+	if took := time.Since(start); took < min {
+		t.Fatalf("request of a delayed type took %v", took)
+	}
+	// It takes the place of the peer's own delay.
+	n0.ft.Delay(n1.id, min, min)
+	n0.ft.DelayType(n1.id, msgEcho, 0, 0)
+	start = time.Now()
+	mustEcho(t, n0, n1)
+	if took := time.Since(start); took >= min {
+		t.Fatalf("request of a type without delay took %v", took)
+	}
+
+	n0.ft.DropType(n1.id, msgEcho)
+	n0.ft.Heal()
+	mustEcho(t, n0, n1)
+}
+
 func TestDropRate(t *testing.T) {
 	f := newFixture(t, 3)
 	n0, n1 := f.nodes[0], f.nodes[1]

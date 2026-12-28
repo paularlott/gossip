@@ -2,6 +2,7 @@ package gossip
 
 import (
 	"context"
+	"math/rand"
 	"sync"
 	"time"
 
@@ -20,11 +21,16 @@ type HealthCheckTask struct {
 	NodeID    NodeID
 	TaskType  HealthCheckType
 	Timestamp hlc.Timestamp
+	node      *Node // whose checking flag the task holds
 }
 
 type HealthMonitor struct {
 	cluster   *Cluster
 	taskQueue chan HealthCheckTask
+	// deadQueue is for dead nodes only, with workers of its own. A ping to one
+	// usually holds its worker until it times out, and there can be many of
+	// them: they must not keep nodes that are up from being checked.
+	deadQueue chan HealthCheckTask
 	ctx       context.Context
 	wg        *sync.WaitGroup
 }
@@ -33,16 +39,18 @@ func newHealthMonitor(cluster *Cluster) *HealthMonitor {
 	return &HealthMonitor{
 		cluster:   cluster,
 		taskQueue: make(chan HealthCheckTask, cluster.config.HealthCheckQueueDepth),
+		deadQueue: make(chan HealthCheckTask, cluster.config.HealthCheckQueueDepth),
 		ctx:       cluster.shutdownContext,
 		wg:        &cluster.shutdownWg,
 	}
 }
 
 func (hm *HealthMonitor) start() {
-	// Start worker pool
+	// Start worker pools
 	for i := 0; i < hm.cluster.config.HealthWorkerPoolSize; i++ {
-		hm.wg.Add(1)
-		go hm.worker()
+		hm.wg.Add(2)
+		go hm.worker(hm.taskQueue)
+		go hm.worker(hm.deadQueue)
 	}
 
 	// Start health scanner
@@ -130,38 +138,79 @@ func (hm *HealthMonitor) deadNodeRetryScheduler() {
 	}
 }
 
+// retryDeadNodes pings the nodes that died within MaxDeadNodeRetryTime.
+//
+// After a partition this is what brings the sides back together: each holds the
+// other for dead, and sends nothing to a dead node otherwise.
 func (hm *HealthMonitor) retryDeadNodes() {
+	hm.pingDeadNodes(func(dead time.Duration) bool { return dead < hm.cluster.config.MaxDeadNodeRetryTime })
+}
+
+// retryLongDeadNodes pings the others, for as long as they are kept. It is called
+// less often: they are probably gone for good, but a partition that lasted this
+// long has to heal as well.
+func (hm *HealthMonitor) retryLongDeadNodes() {
+	hm.pingDeadNodes(func(dead time.Duration) bool { return dead >= hm.cluster.config.MaxDeadNodeRetryTime })
+}
+
+func (hm *HealthMonitor) pingDeadNodes(due func(dead time.Duration) bool) {
 	deadNodes := hm.cluster.nodes.getAllInStates([]NodeState{NodeDead})
+	// With more of them than the queue holds, it must not be the same ones that
+	// miss out every time.
+	rand.Shuffle(len(deadNodes), func(i, j int) { deadNodes[i], deadNodes[j] = deadNodes[j], deadNodes[i] })
+	now := hlc.Now().Time()
 	for _, node := range deadNodes {
-		// Only retry dead nodes that haven't been dead too long
-		timeSinceDead := hlc.Now().Time().Sub(node.GetObservedStateTime().Time())
-		if timeSinceDead < hm.cluster.config.MaxDeadNodeRetryTime {
+		if due(now.Sub(node.GetObservedStateTime().Time())) {
 			hm.enqueueHealthCheck(node.ID, DeadNodeRetry)
 		}
 	}
 }
 
+// heardFromDead has a dead node pinged at once: it has just sent us something
+// itself. Hearing it is not enough to take it for alive, as the link may work in
+// that direction only.
+func (hm *HealthMonitor) heardFromDead(node *Node) {
+	hm.enqueueHealthCheck(node.ID, DeadNodeRetry)
+}
+
+// enqueueHealthCheck queues a check of the node, unless one is waiting or under
+// way: with slow checks they would pile up otherwise.
 func (hm *HealthMonitor) enqueueHealthCheck(nodeID NodeID, taskType HealthCheckType) {
+	node := hm.cluster.nodes.get(nodeID)
+	if node == nil || !node.checking.CompareAndSwap(false, true) {
+		return
+	}
 	task := HealthCheckTask{
 		NodeID:    nodeID,
 		TaskType:  taskType,
 		Timestamp: hlc.Now(),
+		node:      node,
 	}
 
+	queue := hm.taskQueue
+	if taskType == DeadNodeRetry {
+		queue = hm.deadQueue
+	}
 	select {
-	case hm.taskQueue <- task:
+	case queue <- task:
 	default:
-		hm.cluster.logger.Warn("health check queue full, dropping task for node", "node_id", nodeID.String())
+		node.checking.Store(false)
+		if taskType != DeadNodeRetry { // those just wait for the next round
+			hm.cluster.logger.Warn("health check queue full, dropping task for node", "node_id", nodeID.String())
+		}
 	}
 }
 
-func (hm *HealthMonitor) worker() {
+func (hm *HealthMonitor) worker(queue <-chan HealthCheckTask) {
 	defer hm.wg.Done()
 
 	for {
 		select {
-		case task := <-hm.taskQueue:
+		case task := <-queue:
 			hm.processHealthCheck(task)
+			if task.node != nil {
+				task.node.checking.Store(false)
+			}
 		case <-hm.ctx.Done():
 			return
 		}
@@ -174,46 +223,44 @@ func (hm *HealthMonitor) processHealthCheck(task HealthCheckTask) {
 		return
 	}
 
-	success := hm.pingNode(node)
+	// What the check finds only counts for the state it was made in. The node
+	// may be found alive or say that it is leaving in the meantime, and neither
+	// must be undone by a ping that went unanswered because it has left since,
+	// or by an answer from just before.
+	state, since := node.GetStateSnapshot()
 
-	switch task.TaskType {
-	case DirectPing:
-		if success {
-			// Node responded, update last activity
-			node.updateLastActivity()
-		} else {
-			// No response, mark as suspect
-			hm.cluster.nodes.updateState(node.ID, NodeSuspect)
-			hm.cluster.logger.Debug("marked node as suspect", "node_id", node.ID.String())
-		}
+	pong := hm.pingNode(context.Background(), node)
+	if pong != nil {
+		hm.answered(node, pong, state, since)
+		return
+	}
 
-	case SuspectRetry:
-		if success {
-			// Node recovered, mark as alive
-			hm.cluster.nodes.updateState(node.ID, NodeAlive)
-			node.updateLastActivity()
-			hm.cluster.logger.Debug("node recovered from suspect", "node_id", node.ID.String())
-		} else {
-			// Still no response, check if should mark as dead
-			timeSinceSuspect := hlc.Now().Time().Sub(node.GetObservedStateTime().Time())
-			if timeSinceSuspect > hm.cluster.config.DeadNodeTimeout {
-				hm.cluster.nodes.updateState(node.ID, NodeDead)
-				hm.cluster.logger.Debug("marked suspect node as dead", "node_id", node.ID.String())
-			}
-		}
+	switch state {
+	case NodeAlive:
+		hm.cluster.nodes.updateStateIfUnchanged(node.ID, NodeSuspect, since)
+		hm.cluster.logger.Debug("marked node as suspect", "node_id", node.ID.String())
 
-	case DeadNodeRetry:
-		if success {
-			// Dead node came back to life!
-			hm.cluster.nodes.updateState(node.ID, NodeAlive)
-			node.updateLastActivity()
-			hm.cluster.logger.Info("dead node recovered", "node_id", node.ID.String())
+	case NodeSuspect:
+		if hlc.Now().Time().Sub(since.Time()) > hm.cluster.config.DeadNodeTimeout {
+			hm.cluster.nodes.updateStateIfUnchanged(node.ID, NodeDead, since)
+			hm.cluster.logger.Debug("marked suspect node as dead", "node_id", node.ID.String())
 		}
-		// If still dead, just leave it as dead - we'll retry again later
 	}
 }
 
-func (hm *HealthMonitor) pingNode(node *Node) bool {
+// answered takes over the state that a node gives in answer to a ping, unless it has
+// changed from what it was when the ping was sent.
+func (hm *HealthMonitor) answered(node *Node, pong *pongMessage, state NodeState, since hlc.Timestamp) {
+	if hm.cluster.nodes.updateStateIfUnchanged(node.ID, pong.NodeState, since) && state != pong.NodeState {
+		hm.cluster.logger.Debug("node answered a ping", "node_id", node.ID.String(),
+			"old_state", state.String(), "new_state", pong.NodeState.String())
+	}
+	node.updateLastActivity()
+}
+
+// pingNode pings the node and takes in what it says about itself, except for its
+// state. It returns nil when there is no answer.
+func (hm *HealthMonitor) pingNode(ctx context.Context, node *Node) *pongMessage {
 	// Don't clear the address preemptively - let the transport resolve on demand.
 	// Clearing before every ping forces DNS re-resolution which can timeout and
 	// cause false suspect/dead transitions, especially in Nomad/Consul environments.
@@ -226,9 +273,9 @@ func (hm *HealthMonitor) pingNode(node *Node) bool {
 	}
 
 	pongMessage := &pongMessage{}
-	err := hm.cluster.sendToWithResponse(node, pingMsg, pingMessage, pongMessage)
+	err := hm.cluster.sendToWithResponseContext(ctx, node, pingMsg, pingMessage, pongMessage)
 	if err != nil {
-		return false
+		return nil
 	}
 
 	// If we got a response, update our view of the node's address if needed
@@ -241,8 +288,5 @@ func (hm *HealthMonitor) pingNode(node *Node) bool {
 		hm.cluster.nodes.notifyMetadataChanged(node)
 	}
 
-	// Record the nodes state
-	hm.cluster.nodes.updateState(node.ID, pongMessage.NodeState)
-
-	return true
+	return pongMessage
 }

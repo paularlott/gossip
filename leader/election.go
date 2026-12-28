@@ -2,6 +2,8 @@ package leader
 
 import (
 	"context"
+	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,49 +17,112 @@ type forgetMessage struct {
 	NodeID gossip.NodeID `msgpack:"nid" json:"nid"`
 }
 
+// heartbeatMessage tells everyone who leads. It carries no authority of its
+// own: a leader sends it only after a majority has renewed its votes.
 type heartbeatMessage struct {
+	// LeaderTime orders the heartbeats of one term, so that a late or repeated
+	// one does not make a silent leader look alive. It is only ever compared
+	// with others from the same leader.
 	LeaderTime time.Time `msgpack:"ts" json:"ts"`
 	Term       uint64    `msgpack:"term" json:"term"` // Election term/epoch number
+
+	Incarnation uint64 `msgpack:"i" json:"i"` // of the leader
+}
+
+type voteKind uint8
+
+const (
+	votePre     voteKind = iota // would you vote for me? changes nothing
+	voteReal                    // vote for me
+	voteRelease                 // I have stopped using your vote
+)
+
+// voteRequest is sent directly to each voter. A release expects no answer.
+type voteRequest struct {
+	Kind voteKind `msgpack:"k" json:"k"`
+	Term uint64   `msgpack:"t" json:"t"`
+
+	// Elected marks the renewal of a term already won: for the voter it is a
+	// heartbeat as well.
+	Elected    bool      `msgpack:"e,omitempty" json:"e,omitempty"`
+	LeaderTime time.Time `msgpack:"ts" json:"ts"`
+
+	Incarnation uint64 `msgpack:"i" json:"i"` // of the sender
+
+	// Leads marks a renewal by the leader, also one that moves to a higher term.
+	Leads bool `msgpack:"l,omitempty" json:"l,omitempty"`
+	// Waiting are the leader's newcomers. The voter leaves them out of the nodes it sees
+	// when it says how many votes it takes.
+	Waiting []gossip.NodeID `msgpack:"w,omitempty" json:"w,omitempty"`
 }
 
 // LeaderElection handles the logic for electing a leader in the cluster
 type LeaderElection struct {
-	cluster       *gossip.Cluster
-	config        *Config
-	leaderID      gossip.NodeID
-	leaderTime    time.Time
-	lastHeartbeat time.Time
-	hasLeader     bool
-	currentTerm   uint64
-	isLeader      bool
+	cluster *gossip.Cluster
+	config  *Config
+	clock   func() instant
+	self    process
+
+	// lock guards the fields down to asked. Nothing sends or waits on the
+	// network while holding it.
 	lock          sync.RWMutex
+	leaderID      gossip.NodeID
+	leaderRun     uint64    // its incarnation
+	leaderTime    time.Time // of the newest heartbeat accepted from leaderID
+	lastHeartbeat instant   // when it arrived
+	hasLeader     bool
+	currentTerm   uint64 // changes only by hearing a leader or by winning
+	released      released
+	isLeader      bool   // won currentTerm; leads only while lease is valid
+	since         uint64 // the term it was elected at, currentTerm or below
+	lease         lease
+	expiryTimer   *time.Timer // steps down when lease ends
+	voter         voter
+	mayVote       bool      // whether this node was eligible when last looked at
+	heardFrom     sightings // of candidates and leaders
+	highest       uint64    // highest term any voter has reported
+	asked         uint64    // highest term this node has asked votes for
+	newcomers     newcomers
+	termStep      time.Duration // for tests: rounds the clock that terms are taken from
+
 	ctx           context.Context
 	cancel        context.CancelFunc
 	eventHandlers *leaderEventHandlers
 	nodeGroup     *gossip.NodeGroup
 	stateHandler  gossip.HandlerID
 	baseline      *baseline.Tracker
+	members       members
+	stability     time.Duration       // StabilityPeriod or what is derived for it
 	minSize       atomic.Pointer[int] // replaces Config.MinClusterSize once SetClusterSize has run
 	startStopMu   sync.Mutex
 	wg            sync.WaitGroup
 	started       bool
 	stopped       bool
 
+	// wake makes the election loop look again at once: the leader has gone.
+	wake chan struct{}
+	// campaignAt is when to stand for election, zero when not planned. Only
+	// the election loop uses it.
+	campaignAt time.Duration
+
 	// watchers receive a callback on every leadership mutation — including
 	// transitions the four public events do not cover, such as a term
-	// advancing while the same node stays leader, or a leader silently
-	// becoming ineligible. Consumers that must react to every change (the
-	// lock pool's recovery, for instance) subscribe here instead of polling.
+	// advancing while the same node stays leader. Consumers that must react to
+	// every change (the lock pool's recovery, for instance) subscribe here
+	// instead of polling.
 	watchersMu    sync.Mutex
 	watchers      []watcherReg
 	nextWatcherID uint64
+	notifying     bool // a goroutine is calling the watchers
+	notifyAgain   bool // and has to go round again
 }
 
 // LeadershipWatcherFn is notified with a consistent snapshot whenever the
 // local node's leadership state changes. It is invoked after the election's
 // lock is released, so it may call back into the election freely — but it runs
 // on the goroutine that observed the change (the election loop or an inbound
-// heartbeat handler), so it must not block.
+// message handler), so it must not block: a leader whose loop is held up cannot
+// renew its lease.
 //
 // It is an alias so that implementations satisfy interfaces requiring the
 // plain function type.
@@ -71,22 +136,30 @@ type watcherReg struct {
 }
 
 // WatchLeadership registers fn to be called on every leadership change, and
-// immediately invokes it once with the current state so callers can dispense
-// with a separate initial poll.
+// immediately invokes it with the current state so callers can dispense with a
+// separate initial poll. Changes in quick succession may be reported as
+// one, with the latest state.
 //
 // The returned cancel unregisters fn and must be called before the consumer is
 // discarded; without it the election retains the consumer for its own lifetime.
 func (le *LeaderElection) WatchLeadership(fn LeadershipWatcherFn) (cancel func()) {
-	le.watchersMu.Lock()
-	le.nextWatcherID++
-	id := le.nextWatcherID
-	le.watchers = append(le.watchers, watcherReg{id: id, fn: fn})
-	le.watchersMu.Unlock()
+	// It joins the others once the state it was given is still the current one,
+	// with the list locked: any later change is then reported to it, and this
+	// call cannot come after that report with an older state.
+	var id uint64
+	for registered := false; !registered; {
+		is, term := le.leadership()
+		fn(is, term)
 
-	le.lock.RLock()
-	is, term := le.isLeader, le.currentTerm
-	le.lock.RUnlock()
-	fn(is, term)
+		le.watchersMu.Lock()
+		if nowIs, nowTerm := le.leadership(); nowIs == is && nowTerm == term {
+			le.nextWatcherID++
+			id = le.nextWatcherID
+			le.watchers = append(le.watchers, watcherReg{id: id, fn: fn})
+			registered = true
+		}
+		le.watchersMu.Unlock()
+	}
 
 	var once sync.Once
 	return func() {
@@ -103,33 +176,51 @@ func (le *LeaderElection) WatchLeadership(fn LeadershipWatcherFn) (cancel func()
 	}
 }
 
-// notifyLeadershipWatchers snapshots the current state and invokes every
-// watcher. Callers must not hold le.lock.
-func (le *LeaderElection) notifyLeadershipWatchers() {
+// leadership is the effective state: whether this node leads right now, and the
+// term.
+func (le *LeaderElection) leadership() (isLeader bool, term uint64) {
 	le.lock.RLock()
-	is, term := le.isLeader, le.currentTerm
-	le.lock.RUnlock()
+	defer le.lock.RUnlock()
+	return le.leadingLocked(), le.currentTerm
+}
 
+// notifyLeadershipWatchers invokes every watcher with the current state.
+// Callers must not hold le.lock. One goroutine at a time does the calling, so
+// the last state a watcher is given is never an old one; a change that arrives
+// meanwhile (also one made by a watcher) has that goroutine go round again.
+func (le *LeaderElection) notifyLeadershipWatchers() {
 	le.watchersMu.Lock()
-	regs := make([]LeadershipWatcherFn, 0, len(le.watchers))
-	for _, r := range le.watchers {
-		regs = append(regs, r.fn)
+	le.notifyAgain = true
+	if le.notifying {
+		le.watchersMu.Unlock()
+		return
 	}
-	le.watchersMu.Unlock()
+	le.notifying = true
+	for le.notifyAgain {
+		le.notifyAgain = false
+		regs := make([]LeadershipWatcherFn, 0, len(le.watchers))
+		for _, r := range le.watchers {
+			regs = append(regs, r.fn)
+		}
+		le.watchersMu.Unlock()
 
-	for _, fn := range regs {
-		fn(is, term)
+		is, term := le.leadership()
+		for _, fn := range regs {
+			fn(is, term)
+		}
+		le.watchersMu.Lock()
 	}
+	le.notifying = false
+	le.watchersMu.Unlock()
 }
 
 // applyState mutates leadership state under the election lock and notifies
 // watchers when fn reports a change. Every mutation of the watcher-visible
 // fields — isLeader, currentTerm, hasLeader, leaderID — goes through here,
 // which makes watcher notification structural: no call site can change
-// leadership state without the notification following. fn must not dispatch
-// events or otherwise re-enter the election; it runs under the writer lock.
-// Public events are the caller's concern and are dispatched after applyState
-// returns.
+// leadership state without the notification following. fn must not re-enter
+// the election; it runs under the writer lock. It queues the public events with
+// emit, so that they are delivered in the order the changes were made.
 func (le *LeaderElection) applyState(fn func() bool) bool {
 	le.lock.Lock()
 	changed := fn()
@@ -138,6 +229,10 @@ func (le *LeaderElection) applyState(fn func() bool) bool {
 		le.notifyLeadershipWatchers()
 	}
 	return changed
+}
+
+func (le *LeaderElection) emit(event EventType, id gossip.NodeID) {
+	le.eventHandlers.enqueue(event, id)
 }
 
 // NewLeaderElection creates a new leader election manager
@@ -170,12 +265,15 @@ func NewLeaderElection(cluster *gossip.Cluster, config *Config) *LeaderElection 
 	election := &LeaderElection{
 		cluster:       cluster,
 		config:        config,
-		hasLeader:     false,
-		currentTerm:   0,
+		clock:         systemClock,
+		self:          process{cluster.LocalNode().ID, cluster.Incarnation()},
+		heardFrom:     make(sightings),
 		ctx:           ctx,
 		cancel:        cancel,
 		eventHandlers: newLeaderEventHandlers(cluster.Logger()),
 		baseline:      baseline.New(stability, shrinkDwell, !config.AutoShrinkDisabled, cluster),
+		stability:     stability,
+		wake:          make(chan struct{}, 1),
 	}
 	if config.ExpectedClusterSize > 0 {
 		election.baseline.SetFloor(config.ExpectedClusterSize)
@@ -202,6 +300,9 @@ func NewLeaderElection(cluster *gossip.Cluster, config *Config) *LeaderElection 
 	if err := cluster.HandleFunc(config.ForgetMessageType, election.handleForget); err != nil {
 		panic(err)
 	}
+	if err := cluster.HandleFuncWithReply(config.VoteMessageType, election.handleVote); err != nil {
+		panic(err)
+	}
 
 	return election
 }
@@ -209,7 +310,7 @@ func NewLeaderElection(cluster *gossip.Cluster, config *Config) *LeaderElection 
 func normalizeConfig(config *Config) *Config {
 	defaults := DefaultConfig()
 	if config == nil {
-		return defaults
+		config = defaults
 	}
 
 	normalized := *config
@@ -232,15 +333,43 @@ func normalizeConfig(config *Config) *Config {
 	if normalized.ForgetMessageType == normalized.HeartbeatMessageType {
 		normalized.ForgetMessageType = normalized.HeartbeatMessageType + 1
 	}
+	if normalized.VoteMessageType < gossip.ReservedMsgsStart {
+		// A second election on the cluster already has to have a forget type of
+		// its own, so following it keeps the vote types apart as well.
+		if normalized.ForgetMessageType == gossip.LeaderForgetMessage {
+			normalized.VoteMessageType = gossip.LeaderVoteMsg
+		} else {
+			normalized.VoteMessageType = normalized.ForgetMessageType + 1
+		}
+	}
+	for normalized.VoteMessageType == normalized.HeartbeatMessageType ||
+		normalized.VoteMessageType == normalized.ForgetMessageType {
+		normalized.VoteMessageType++
+	}
 
 	return &normalized
+}
+
+// renewInterval is how often a leader renews its votes: LeaderCheckInterval, or
+// more often when that would leave fewer than three attempts in a lease.
+func (le *LeaderElection) renewInterval() time.Duration {
+	return min(le.config.LeaderCheckInterval, le.config.LeaderTimeout/3)
+}
+
+// roundTimeout bounds one round of votes. It is well below the lease, so that a
+// round that fails leaves time for another.
+func (le *LeaderElection) roundTimeout() time.Duration {
+	return le.config.LeaderTimeout / 4
 }
 
 func (le *LeaderElection) HandleEventFunc(eventType EventType, handler LeaderEventHandler) {
 	le.eventHandlers.add(eventType, handler)
 }
 
-// Start the election check process
+// Start the election check process.
+//
+// A node takes no part in electing anybody for the first LeaderTimeout, since
+// it may have voted just before it was restarted and has no record of it.
 func (le *LeaderElection) Start() {
 	le.startStopMu.Lock()
 	defer le.startStopMu.Unlock()
@@ -251,31 +380,38 @@ func (le *LeaderElection) Start() {
 
 	le.started = true
 
-	// Kick off initial election
-	le.checkAndElectLeader()
+	le.observe()
+	le.lock.Lock()
+	le.mayVote = le.localEligible()
+	le.voter.start(le.clock().mono, le.config.LeaderTimeout)
+	le.lock.Unlock()
 
-	// Start periodic checks in a goroutine
 	le.wg.Add(1)
 	go le.runElectionLoop()
 }
 
-// runElectionLoop runs the periodic election checks
+// runElectionLoop checks on the leader, or renews this node's lease, until the
+// election stops. Everything that waits for votes happens on this goroutine.
 func (le *LeaderElection) runElectionLoop() {
 	defer le.wg.Done()
-	ticker := time.NewTicker(le.config.LeaderCheckInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
 	for {
 		select {
-		case <-ticker.C:
-			le.checkAndElectLeader()
+		case <-timer.C:
+		case <-le.wake:
+			le.campaignAt = 0 // circumstances have changed: plan afresh
 		case <-le.ctx.Done():
 			return
 		}
+		timer.Reset(max(le.checkAndElectLeader(), time.Millisecond))
 	}
 }
 
-// Stop terminates the leader election process
+// Stop terminates the leader election process. A leader first stops leading and
+// then gives its votes back, so that the others can replace it without waiting
+// for them to expire.
 func (le *LeaderElection) Stop() {
 	le.startStopMu.Lock()
 	if le.stopped {
@@ -287,12 +423,17 @@ func (le *LeaderElection) Stop() {
 
 	le.cancel()
 	le.wg.Wait()
+	le.stepDown("election stopped", nil)
+	// Bounded, because a handler may be what called Stop.
+	le.eventHandlers.wait(le.config.LeaderTimeout)
+
 	if le.nodeGroup != nil {
 		le.nodeGroup.Close()
 	}
 	le.cluster.RemoveNodeStateChangeHandler(le.stateHandler)
 	le.cluster.UnregisterMessageType(le.config.HeartbeatMessageType)
 	le.cluster.UnregisterMessageType(le.config.ForgetMessageType)
+	le.cluster.UnregisterMessageType(le.config.VoteMessageType)
 }
 
 // getEligibleNodes returns nodes that are eligible for leader election: the alive nodes, and with metadata filtering
@@ -314,49 +455,139 @@ func (le *LeaderElection) getEligibleNodes() []*gossip.Node {
 	return le.cluster.AliveNodes()
 }
 
-// checkAndElectLeader checks if we need to elect a new leader and does so if necessary
-func (le *LeaderElection) checkAndElectLeader() {
-	// Keep the quorum baseline current before any quorum decision is taken.
-	if le.baseline != nil {
-		le.baseline.Observe(le.getEligibleNodes(), time.Now())
+// voters returns the other nodes to ask for a vote. Suspect nodes are asked
+// too: they are often only slow, and unlike a guess at who is alive a vote
+// received is a fact.
+func (le *LeaderElection) voters() []*gossip.Node {
+	var nodes []*gossip.Node
+	if le.nodeGroup != nil {
+		nodes = le.nodeGroup.GetNodes(nil)
+	} else {
+		nodes = le.cluster.RoutableNodes()
 	}
-
-	// If metadata filtering is enabled and local node is not eligible, don't participate
-	if le.nodeGroup != nil && !le.nodeGroup.Contains(le.cluster.LocalNode().ID) {
-		// Clear any leader state since we're not eligible to participate,
-		// however maintain the leader information
-		stepped := le.applyState(func() bool {
-			if !le.isLeader {
-				return false
-			}
-			le.isLeader = false
-			return true
-		})
-
-		if stepped {
-			le.eventHandlers.dispatch(SteppedDownEvent, le.cluster.LocalNode().ID)
+	self := le.cluster.LocalNode().ID
+	peers := make([]*gossip.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.ID != self && n.Routable() {
+			peers = append(peers, n)
 		}
-		return
 	}
-
-	// First, check if there's already a valid leader
-	if le.HasLeader() {
-		// If we are the leader then send a heartbeat
-		if le.IsLeader() {
-			le.sendLeaderHeartbeat()
-		}
-		return
-	}
-
-	// We need to elect a leader
-	le.electLeader()
+	return peers
 }
 
-// IsLeader returns true if the local node is the current leader
+// eligible reports whether the node may lead and vote.
+func (le *LeaderElection) eligible(node *gossip.Node) bool {
+	return len(le.config.MetadataCriteria) == 0 ||
+		gossip.NodeMatchesCriteria(node, le.config.MetadataCriteria)
+}
+
+// localEligible reports whether this node may lead and vote: it matches the
+// criteria and is not on its way out of the cluster.
+func (le *LeaderElection) localEligible() bool {
+	local := le.cluster.LocalNode()
+	return local.Alive() && le.eligible(local)
+}
+
+// checkEligibleLocked is localEligible, and has a node that has just become
+// eligible wait before it votes, as after Start: it may have taken the place of
+// another whose vote still counts. The nodes that vote are then no more than
+// before at any time, and the majorities among them go on overlapping. Caller
+// holds le.lock.
+func (le *LeaderElection) checkEligibleLocked() bool {
+	eligible := le.localEligible()
+	if eligible && !le.mayVote && le.voter.started {
+		le.voter.start(le.clock().mono, le.config.LeaderTimeout)
+	}
+	le.mayVote = eligible
+	return eligible
+}
+
+// checkAndElectLeader renews the lease of a leader, and otherwise sees to it
+// that there is one. It returns how long to wait before the next check.
+func (le *LeaderElection) checkAndElectLeader() time.Duration {
+	// Keep the quorum baseline current before any quorum decision is taken.
+	le.observe()
+
+	interval := le.renewInterval()
+
+	le.lock.Lock()
+	eligible := le.checkEligibleLocked()
+	le.lock.Unlock()
+	if !eligible {
+		le.stepDown("no longer eligible", nil)
+		le.dropLostLeader()
+		le.campaignAt = 0
+		return interval
+	}
+
+	le.expireLease()
+	if le.IsLeader() {
+		le.campaignAt = 0
+		return le.renew()
+	}
+	if le.HasLeader() {
+		le.campaignAt = 0
+		// Look again as soon as this leader's silence is long enough.
+		le.lock.RLock()
+		left := le.config.LeaderTimeout - le.clock().since(le.lastHeartbeat)
+		le.lock.RUnlock()
+		return min(interval, left+time.Millisecond)
+	}
+	le.dropLostLeader()
+
+	now := le.clock().mono
+	if le.campaignAt == 0 {
+		le.campaignAt = now + le.standingDelay()
+	}
+	if left := le.campaignAt - now; left > 0 {
+		return min(left, interval)
+	}
+
+	won, retry := le.campaign()
+	if won {
+		le.campaignAt = 0
+		return interval
+	}
+	le.campaignAt = le.clock().mono + retry
+	return min(retry, interval)
+}
+
+// standingDelay is how long this node holds back before standing for election.
+// It grows with the node's rank by ID, so the lowest ID is normally elected,
+// while the others still try when it is unable to win.
+func (le *LeaderElection) standingDelay() time.Duration {
+	self := le.cluster.LocalNode().ID.String()
+	rank, nodes := 0, le.getEligibleNodes()
+	for _, n := range nodes {
+		if n.ID.String() < self {
+			rank++
+		}
+	}
+	// One that has not known a leader since it started comes after all the others, who are
+	// likely to know more of what the last one did.
+	le.lock.RLock()
+	if le.currentTerm == 0 {
+		rank += len(nodes)
+	}
+	le.lock.RUnlock()
+	step := max(le.renewInterval()/4, 10*time.Millisecond)
+	// In a large cluster the last in line must not wait for ever.
+	delay := min(time.Duration(rank)*step, le.config.LeaderTimeout)
+	return delay + rand.N(step/2)
+}
+
+// leadingLocked reports whether this node leads at this very moment. Caller
+// holds le.lock.
+func (le *LeaderElection) leadingLocked() bool {
+	return le.isLeader && le.lease.valid(le.clock())
+}
+
+// IsLeader returns true if the local node is the current leader. It holds only
+// for the instant of the call: the lease behind it is checked every time.
 func (le *LeaderElection) IsLeader() bool {
 	le.lock.RLock()
 	defer le.lock.RUnlock()
-	return le.isLeader
+	return le.leadingLocked()
 }
 
 // GetLeaderID returns the ID of the current leader node
@@ -371,310 +602,521 @@ func (le *LeaderElection) GetLeader() *gossip.Node {
 		return nil // No leader currently
 	}
 
-	le.lock.RLock()
-	defer le.lock.RUnlock()
-	return le.cluster.GetNode(le.leaderID)
+	return le.cluster.GetNode(le.GetLeaderID())
 }
 
-// hasLeader checks if there's already a leader that has sent a heartbeat recently
+// HasLeader reports whether there is a leader: this node, while its lease
+// lasts, or another that is alive and has been heard from within LeaderTimeout.
+// It does not count the visible nodes: only a leader that keeps being given a
+// majority's votes sends heartbeats.
 func (le *LeaderElection) HasLeader() bool {
 	le.lock.RLock()
 	defer le.lock.RUnlock()
 
-	// If we don't have a leader yet, no valid leader
-	if !le.hasLeader {
-		return false
+	if le.isLeader {
+		return le.leadingLocked()
 	}
-
-	// Cache eligible nodes to avoid multiple calls
-	var eligibleNodes []*gossip.Node
-	var isParticipating bool
-
-	if le.nodeGroup != nil {
-		isParticipating = le.nodeGroup.Contains(le.cluster.LocalNode().ID)
-		eligibleNodes = le.nodeGroup.GetNodes(nil)
-	} else {
-		eligibleNodes = le.cluster.AliveNodes()
-		isParticipating = true
-	}
-
-	requiredQuorum := le.calculateQuorumForNodes(len(eligibleNodes))
-	numEligible := len(eligibleNodes)
-
-	if numEligible < requiredQuorum {
-		// Log loss of quorum if desired
-		le.cluster.Logger().
-			With("eligibleNodes", numEligible).
-			With("requiredQuorum", requiredQuorum).
-			With("participating", isParticipating).
-			Warn("Quorum lost among eligible nodes")
-		return false // Not enough nodes for quorum
-	}
-
-	// If the last heartbeat is too old, the leader is not valid anymore
-	if time.Since(le.lastHeartbeat) > le.config.LeaderTimeout {
-		return false
-	}
-
-	// Check if the leader node still exists and is eligible
-	leader := le.cluster.GetNode(le.leaderID)
-	if leader == nil || leader.GetObservedState() != gossip.NodeAlive {
-		return false
-	}
-
-	// If metadata filtering is enabled, check if current leader is still eligible
-	// This applies to both participating and non-participating nodes
-	if le.nodeGroup != nil {
-		if !le.nodeGroup.Contains(leader.ID) {
-			le.cluster.Logger().
-				With("leaderId", le.leaderID).
-				Debug("Current leader no longer eligible due to metadata mismatch")
-			return false
-		}
-	}
-
-	return true
+	return le.followingLocked()
 }
 
-// electLeader chooses a new leader from the alive nodes if quorum is met
-func (le *LeaderElection) electLeader() {
-	// Get eligible nodes based on metadata filtering
-	eligibleNodes := le.getEligibleNodes()
-	numEligible := len(eligibleNodes)
-
-	// Check for quorum among eligible nodes
-	requiredQuorum := le.calculateQuorumForNodes(numEligible)
-
-	if numEligible < requiredQuorum {
-		le.cluster.Logger().
-			With("eligibleNodes", numEligible).
-			With("requiredQuorum", requiredQuorum).
-			Debug("Quorum not met, cannot elect leader")
-
-		// Optional: If we previously had a leader but lost quorum, clear the leader state.
-		var hadLeader, wasLeader bool
-		var lostID gossip.NodeID
-		le.applyState(func() bool {
-			hadLeader = le.hasLeader
-			wasLeader = le.isLeader
-			lostID = le.leaderID
-			if !hadLeader {
-				return false
-			}
-			le.cluster.Logger().Warn("lost leader due to lack of quorum", "leader_id", lostID)
-			le.hasLeader = false
-			le.isLeader = false
-			return true
-		})
-
-		if hadLeader {
-			if wasLeader {
-				le.eventHandlers.dispatch(SteppedDownEvent, le.cluster.LocalNode().ID)
-			}
-			le.eventHandlers.dispatch(LeaderLostEvent, lostID)
-		}
-		return
+// followingLocked reports whether another node is known to lead. Caller holds
+// le.lock.
+func (le *LeaderElection) followingLocked() bool {
+	if !le.hasLeader || le.isLeader || le.clock().since(le.lastHeartbeat) > le.config.LeaderTimeout {
+		return false
 	}
+	leader := le.cluster.GetNode(le.leaderID)
+	return leader != nil && leader.Alive() && le.eligible(leader)
+}
 
-	// Quorum met, proceed with election
-	// Simple leader election strategy: use the node with the "lowest" ID
-	var candidateNode *gossip.Node
-	for _, node := range eligibleNodes {
-		if candidateNode == nil || node.ID.String() < candidateNode.ID.String() {
-			candidateNode = node
-		}
-	}
-	if candidateNode == nil {
-		le.cluster.Logger().Error("no candidate node found despite meeting quorum")
-		return
-	}
-
-	localNode := le.cluster.LocalNode()
-
-	var wasLeader, isLeader, hadLeader bool
-	var prevLeaderID gossip.NodeID
-	var term uint64
+// dropLostLeader clears a leader that HasLeader no longer accepts.
+func (le *LeaderElection) dropLostLeader() {
 	le.applyState(func() bool {
-		wasLeader = le.isLeader
-		prevLeaderID = le.leaderID
-		hadLeader = le.hasLeader
-
-		le.currentTerm++
-
-		le.leaderID = candidateNode.ID
-		le.hasLeader = true
-		le.lastHeartbeat = time.Now()
-		le.leaderTime = le.lastHeartbeat
-		le.isLeader = (candidateNode.ID == localNode.ID)
-		// Snapshot under the lock; the fields may change once it is released.
-		isLeader = le.isLeader
-		term = le.currentTerm
+		if !le.hasLeader || le.isLeader || le.followingLocked() {
+			return false
+		}
+		le.cluster.Logger().Debug("lost leader", "leader_id", le.leaderID.String(), "term", le.currentTerm)
+		le.hasLeader = false
+		le.emit(LeaderLostEvent, le.leaderID)
 		return true
 	})
+}
 
-	le.cluster.Logger().
-		With("leaderId", candidateNode.ID.String()).
-		With("term", term).
-		With("isLocal", isLeader).
-		Debug("New leader elected", "quorum_eligible", numEligible, "quorum_required", requiredQuorum)
+// --- Standing for election and staying elected ---
 
-	// Dispatch events based on the transition this call made
-	leaderChanged := !hadLeader || prevLeaderID != candidateNode.ID
-	becameLeader := !wasLeader && isLeader
-	steppedDown := wasLeader && !isLeader
-
-	if steppedDown {
-		le.eventHandlers.dispatch(SteppedDownEvent, localNode.ID)
-	}
-	if becameLeader {
-		le.eventHandlers.dispatch(BecameLeaderEvent, localNode.ID)
-	}
-
-	// Dispatch LeaderElectedEvent if the leader actually changed or if we didn't have one before
-	if leaderChanged {
-		le.eventHandlers.dispatch(LeaderElectedEvent, candidateNode.ID)
+// round asks every voter, this node included, and returns as soon as the
+// outcome is known. Requests still out at that point run on to their deadline,
+// so a slow voter's promise is renewed too, and what else their answers say is
+// taken note of (learn). They do not change the outcome.
+//
+// A leader that asks for a renewal does without the votes of newcomers.
+func (le *LeaderElection) round(req voteRequest) (b *ballot, started instant) {
+	seen := nodeIDs(le.getEligibleNodes())
+	peers := le.voters()
+	if req.Leads {
+		le.lock.RLock()
+		req.Waiting = le.newcomers.list()
+		le.lock.RUnlock()
 	}
 
-	// If we're the leader, announce ourselves immediately
-	if le.IsLeader() {
+	// The clock is read before anything is asked: see newLease.
+	started = le.clock()
+	req.LeaderTime = clockBase.Round(0).Add(started.mono)
+	req.Incarnation = le.self.incarnation
+	if req.Kind == voteReal {
+		le.lock.Lock()
+		le.asked = max(le.asked, req.Term)
+		le.lock.Unlock()
+	}
+
+	b = newBallot(le.calculateQuorumForNodes(len(seen)), len(peers)+1)
+	mine := le.answer(le.cluster.LocalNode(), req)
+	le.learn(mine)
+	b.add(mine)
+	if b.lost() {
+		return b, started // not enough voters in sight to be worth asking
+	}
+
+	// The lease hangs on these messages: they must not wait for a connection that
+	// other traffic has taken.
+	ctx, cancel := context.WithTimeout(gossip.WithDedicatedConnection(le.ctx), le.roundTimeout())
+	type answer struct {
+		*voteReply
+		from    gossip.NodeID
+		excused bool
+	}
+	replies := make(chan answer, len(peers))
+	var out sync.WaitGroup
+	for _, peer := range peers {
+		out.Add(1)
+		le.wg.Add(1)
+		go func() {
+			defer le.wg.Done()
+			defer out.Done()
+			reply := &voteReply{}
+			if err := le.cluster.SendToWithResponseContext(ctx, peer, le.config.VoteMessageType, &req, reply); err != nil {
+				replies <- answer{}
+				return
+			}
+			le.learn(*reply)
+			excused := false
+			if req.Leads {
+				le.lock.Lock()
+				excused = le.newcomers.answered(peer.ID, *reply, started.mono, le.clock().mono, le.config.LeaderTimeout)
+				le.lock.Unlock()
+			}
+			replies <- answer{reply, peer.ID, excused}
+		}()
+	}
+	le.wg.Add(1)
+	go func() {
+		defer le.wg.Done()
+		out.Wait()
+		cancel()
+	}()
+
+	// A pre-vote that is already won still listens a moment longer, for voters
+	// who know the cluster to be larger than this node thinks (votesSuffice).
+	var settled <-chan time.Time
+	for !b.lost() && b.pending > 0 {
+		if b.won() {
+			if req.Kind != votePre {
+				break
+			}
+			if settled == nil {
+				settled = time.After(le.config.LeaderTimeout / 20)
+			}
+		}
+		select {
+		case reply := <-replies:
+			switch {
+			case reply.voteReply == nil:
+				b.miss()
+			case reply.excused:
+				seen = without(seen, reply.from)
+				b.excuse(*reply.voteReply, le.calculateQuorumForNodes(len(seen)))
+			default:
+				b.add(*reply.voteReply)
+			}
+			continue
+		case <-settled:
+		case <-ctx.Done():
+		}
+		break
+	}
+
+	return b, started
+}
+
+func nodeIDs(nodes []*gossip.Node) []gossip.NodeID {
+	ids := make([]gossip.NodeID, len(nodes))
+	for i, n := range nodes {
+		ids[i] = n.ID
+	}
+	return ids
+}
+
+func without(ids []gossip.NodeID, gone ...gossip.NodeID) []gossip.NodeID {
+	return slices.DeleteFunc(ids, func(id gossip.NodeID) bool { return slices.Contains(gone, id) })
+}
+
+// learn takes from a voter's answer what matters beyond the round it was given in.
+// It is called for every answer, also when the round has been decided without it: a
+// voter may always be the last, and be the only one to know.
+//
+// The Quorum of such an answer is not among it. With MinClusterSize above half of the
+// group a majority has agreed already, and no answer can outweigh it.
+func (le *LeaderElection) learn(r voteReply) {
+	le.lock.Lock()
+	le.highest = max(le.highest, r.Promised)
+	// Two processes have this node's ID. They must not both vote in its name, so
+	// neither does while the other is about. During the wait after Start it is
+	// most likely this node's own earlier life that was heard; if not, it will
+	// be heard again.
+	now := le.clock().mono
+	rival := r.Rival && now >= le.voter.readyAt
+	if rival {
+		le.voter.start(now, le.config.LeaderTimeout)
+	}
+	le.lock.Unlock()
+	if rival {
+		le.cluster.Logger().Error("another process is running with this node's ID", "node_id", le.self.id.String())
+	}
+}
+
+// campaign stands for election. When it does not win it returns how long to
+// wait before trying again.
+func (le *LeaderElection) campaign() (won bool, retry time.Duration) {
+	// Asking first whether the votes are there to be had keeps a node that
+	// cannot win (cut off, or the only one to have lost sight of the leader)
+	// from driving up terms and tying up votes.
+	pre, _ := le.round(voteRequest{Kind: votePre})
+	if !pre.won() {
+		wait := pre.wait()
+		if wait <= 0 {
+			wait = le.renewInterval() / 2
+		}
+		return false, wait + le.standingDelay()
+	}
+
+	// A term asked for before is not asked for again: a release of it may still
+	// be on its way, and would free the new votes while they are in use.
+	le.lock.RLock()
+	known := max(le.highest, le.voter.promised, le.currentTerm, le.asked)
+	le.lock.RUnlock()
+	term := nextTerm(known, le.clock().wall.Truncate(le.termStep))
+
+	b, started := le.round(voteRequest{Kind: voteReal, Term: term})
+	if b.won() && le.takeOffice(term, newLease(started, b.lease)) {
+		le.cluster.Logger().Debug("elected leader", "term", term, "votes", len(b.granted), "quorum", b.own)
 		le.sendLeaderHeartbeat()
+		return true, 0
 	}
+	le.releaseVotes(term)
+	return false, le.renewInterval()/4 + le.standingDelay()
+}
+
+// takeOffice makes this node the leader at a term it has won.
+func (le *LeaderElection) takeOffice(term uint64, l lease) bool {
+	return le.applyState(func() bool {
+		// A leader heard at this term or above while the votes came in, a round
+		// that took too long, or a Stop: the votes are given back unused.
+		if le.ctx.Err() != nil || term <= le.currentTerm || !l.valid(le.clock()) {
+			return false
+		}
+		self := le.self.id
+		le.currentTerm, le.since = term, term
+		le.leaderID, le.leaderRun = self, le.self.incarnation
+		le.hasLeader = true
+		le.isLeader = true
+		le.setLeaseLocked(l)
+		le.emit(BecameLeaderEvent, self)
+		le.emit(LeaderElectedEvent, self)
+		return true
+	})
+}
+
+// renew extends the lease of a leader and returns how long to wait before the
+// next renewal.
+func (le *LeaderElection) renew() time.Duration {
+	le.lock.RLock()
+	current := le.currentTerm
+	known := max(le.highest, le.voter.promised)
+	asked := le.asked
+	le.lock.RUnlock()
+
+	// A voter that has seen a higher term will not vote for this one again, and
+	// its followers would not accept it. Moving to a higher term, under the
+	// lease already held, brings them back without a change of leader.
+	term := current
+	if known > current {
+		term = nextTerm(max(known, asked), le.clock().wall.Truncate(le.termStep))
+	}
+
+	b, started := le.round(voteRequest{Kind: voteReal, Term: term, Elected: term == current, Leads: true})
+	if !b.won() {
+		return le.renewInterval() / 4 // the lease still runs; try again soon
+	}
+
+	renewed := false
+	le.applyState(func() bool {
+		l := newLease(started, b.lease)
+		// A lease that has lapsed is not picked up again, even with the votes
+		// in hand: others may have been told that this node leads no more.
+		if le.ctx.Err() != nil || !le.leadingLocked() || le.currentTerm != current || !l.valid(le.clock()) {
+			return false
+		}
+		renewed = true
+		le.setLeaseLocked(l)
+		le.currentTerm = term
+		return term != current
+	})
+	if !renewed {
+		le.expireLease()
+		if !le.IsLeader() {
+			le.releaseVotes(term)
+		}
+		return 0
+	}
+
+	le.sendLeaderHeartbeat()
+	if b.promised > term {
+		return 0
+	}
+	return le.renewInterval() - le.clock().since(started)
+}
+
+// setLeaseLocked installs a lease and the timer that ends it. Caller holds
+// le.lock.
+func (le *LeaderElection) setLeaseLocked(l lease) {
+	le.lease = l
+	left := l.remaining(le.clock())
+	if le.expiryTimer == nil {
+		le.expiryTimer = time.AfterFunc(left, le.expireLease)
+	} else {
+		le.expiryTimer.Reset(left)
+	}
+}
+
+// expireLease steps down when the lease has run out. IsLeader is already false
+// by then; this is what tells everybody else.
+func (le *LeaderElection) expireLease() {
+	le.stepDown("lease expired", func() bool { return !le.leadingLocked() })
+
+	le.lock.Lock()
+	if le.isLeader && le.expiryTimer != nil {
+		le.expiryTimer.Reset(max(le.lease.remaining(le.clock()), time.Millisecond)) // it was renewed meanwhile
+	}
+	le.lock.Unlock()
+}
+
+// stepDown ends this node's leadership, if it has it and when (called under
+// le.lock, nil for always) agrees, and gives its votes back.
+func (le *LeaderElection) stepDown(reason string, when func() bool) {
+	var asked uint64
+	stepped := le.applyState(func() bool {
+		if !le.isLeader || (when != nil && !when()) {
+			return false
+		}
+		asked = le.asked
+		le.hasLeader = false
+		le.resignLocked()
+		le.emit(LeaderLostEvent, le.leaderID)
+		return true
+	})
+	if stepped {
+		le.cluster.Logger().Info("stepping down as leader", "reason", reason)
+		le.releaseVotes(asked)
+	}
+}
+
+// resignLocked is the part of stepping down common to every reason for it.
+// Caller holds le.lock.
+func (le *LeaderElection) resignLocked() {
+	le.isLeader = false
+	le.lease = lease{}
+	if le.expiryTimer != nil {
+		le.expiryTimer.Stop()
+	}
+	le.emit(SteppedDownEvent, le.cluster.LocalNode().ID)
+}
+
+// releaseVotes tells every voter that this node no longer uses votes given to
+// it at term or below. The caller must have stopped leading. Delivery is not
+// awaited: a voter that misses it is free when the vote expires.
+func (le *LeaderElection) releaseVotes(term uint64) {
+	le.lock.Lock()
+	le.voter.release(le.self, term)
+	le.lock.Unlock()
+
+	req := voteRequest{Kind: voteRelease, Term: term, Incarnation: le.self.incarnation}
+	for _, peer := range le.voters() {
+		if err := le.cluster.SendToReliable(peer, le.config.VoteMessageType, &req); err != nil {
+			le.cluster.Logger().WithError(err).Debug("failed to release vote", "node_id", peer.ID.String())
+		}
+	}
+}
+
+// --- Voting ---
+
+// handleVote answers a candidate, or takes back a vote it has finished with.
+func (le *LeaderElection) handleVote(sender *gossip.Node, packet *gossip.Packet) (interface{}, error) {
+	if sender == nil {
+		return nil, nil
+	}
+	var req voteRequest
+	if err := packet.Unmarshal(&req); err != nil {
+		return nil, err
+	}
+	if req.Kind == voteRelease {
+		le.takeRelease(process{sender.ID, req.Incarnation}, req.Term)
+		return nil, nil
+	}
+	reply := le.answer(sender, req)
+	return &reply, nil
+}
+
+// answer is this node's vote on a request, its own included.
+func (le *LeaderElection) answer(from *gossip.Node, req voteRequest) voteReply {
+	quorum := le.calculateQuorumForNodes(len(without(nodeIDs(le.getEligibleNodes()), req.Waiting...)))
+	who := process{from.ID, req.Incarnation}
+
+	var reply voteReply
+	le.applyState(func() bool {
+		now := le.clock()
+		rival := who != le.self && le.heardFrom.add(who, now.mono, le.config.LeaderTimeout)
+		reply = voteReply{Promised: le.voter.promised, Rival: rival}
+		if le.ctx.Err() != nil || !le.checkEligibleLocked() || !le.eligible(from) {
+			return false
+		}
+		// Whoever still hears a leader does not help to replace it, even when
+		// its vote went elsewhere or has been forgotten. A renewal is judged by
+		// its term alone.
+		if !req.Elected && le.leaderLocked() != who && le.followingLocked() {
+			reply.Wait = le.config.LeaderTimeout - now.since(le.lastHeartbeat)
+			return false
+		}
+		reply = le.voter.consider(now.mono, who, req.Term, le.config.LeaderTimeout, req.Kind == votePre)
+		if reply.NotReady && req.Leads {
+			reply = le.voter.standBy(now.mono, who, req.Term, le.config.LeaderTimeout, reply)
+		}
+		reply.Rival = rival
+		if !reply.Granted || !req.Elected || who == le.self {
+			return false
+		}
+		return le.followLocked(from, req.Incarnation, req.Term, req.LeaderTime)
+	})
+	reply.Quorum = quorum
+	return reply
+}
+
+// leaderLocked is the process last known to lead. Caller holds le.lock.
+func (le *LeaderElection) leaderLocked() process { return process{le.leaderID, le.leaderRun} }
+
+// takeRelease frees the vote given to a node that has stopped leading, or that
+// failed to be elected, and looks for a new leader at once.
+func (le *LeaderElection) takeRelease(from process, term uint64) {
+	freed := false
+	le.applyState(func() bool {
+		freed = le.voter.release(from, term)
+		if le.isLeader || le.leaderLocked() != from || le.currentTerm > term {
+			return false
+		}
+		// A heartbeat still on its way must not bring it back.
+		le.released.add(from, term)
+		if !le.hasLeader {
+			return false
+		}
+		freed = true
+		le.hasLeader = false
+		le.emit(LeaderLostEvent, from.id)
+		return true
+	})
+	if freed {
+		le.wakeLoop()
+	}
+}
+
+func (le *LeaderElection) wakeLoop() {
+	select {
+	case le.wake <- struct{}{}:
+	default:
+	}
+}
+
+// followLocked takes sender as the leader at term, or notes that it is still
+// there. It reports whether that changed anything. Caller holds le.lock.
+func (le *LeaderElection) followLocked(sender *gossip.Node, incarnation, term uint64, sent time.Time) bool {
+	who := process{sender.ID, incarnation}
+	same := le.leaderLocked() == who
+	known := followed{le.leaderLocked(), le.currentTerm, le.leaderTime, le.released}
+	if (le.isLeader && term == le.currentTerm) || !known.accepts(who, term, sent) {
+		return false
+	}
+
+	le.voter.heard(who, term)
+	// A leader this node cannot see alive is not one it can use. It is taken up
+	// once the cluster finds it alive again.
+	usable := sender.Alive()
+	newLeader := !le.hasLeader || !same
+	changed := !same || le.hasLeader != usable || term != le.currentTerm
+	le.currentTerm = term
+	le.leaderID, le.leaderRun = sender.ID, incarnation
+	le.leaderTime = sent
+	le.lastHeartbeat = le.clock()
+
+	if le.isLeader {
+		le.resignLocked()
+	}
+	le.hasLeader = usable
+	if newLeader && usable {
+		le.cluster.Logger().Debug("following leader", "leader_id", sender.ID.String(), "term", term)
+		le.emit(LeaderElectedEvent, sender.ID)
+	}
+	return changed
 }
 
 // sendLeaderHeartbeat announces our leadership to the cluster
 func (le *LeaderElection) sendLeaderHeartbeat() {
-	// Announce leadership to the cluster
-	leaderTime := time.Now()
-
 	le.lock.RLock()
-	currentTerm := le.currentTerm
+	leading, term := le.leadingLocked(), le.currentTerm
+	sent := clockBase.Round(0).Add(le.clock().mono)
 	le.lock.RUnlock()
-
-	msg := heartbeatMessage{
-		LeaderTime: leaderTime,
-		Term:       currentTerm,
-	}
-	if err := le.cluster.Send(le.config.HeartbeatMessageType, &msg); err != nil {
-		le.cluster.Logger().WithError(err).Warn("failed to send leader heartbeat")
+	if !leading {
 		return
 	}
 
-	le.lock.Lock()
-	le.leaderTime = leaderTime
-	le.lastHeartbeat = time.Now()
-	le.lock.Unlock()
+	msg := heartbeatMessage{LeaderTime: sent, Term: term, Incarnation: le.self.incarnation}
+	if err := le.cluster.Send(le.config.HeartbeatMessageType, &msg); err != nil {
+		le.cluster.Logger().WithError(err).Warn("failed to send leader heartbeat")
+	}
 }
 
 // handleLeaderHeartbeat is called to process incoming heartbeat messages
 func (le *LeaderElection) handleLeaderHeartbeat(sender *gossip.Node, packet *gossip.Packet) error {
-	select {
-	case <-le.ctx.Done():
-		return nil
-	default:
-	}
-
-	if sender == nil {
+	if le.ctx.Err() != nil || sender == nil || !le.eligible(sender) || sender.ID == le.cluster.LocalNode().ID {
 		return nil
 	}
 
-	// If metadata filtering is enabled, only accept heartbeats from eligible nodes
-	if le.nodeGroup != nil && !le.nodeGroup.Contains(sender.ID) {
-		return nil
-	}
-
-	// Handle the heartbeat message
 	var msg heartbeatMessage
 	if err := packet.Unmarshal(&msg); err != nil {
 		le.cluster.Logger().Error("failed to unmarshal heartbeat message", "error", err)
 		return err
 	}
 
-	var wasLeader, isLeader, hadLeader bool
-	var prevLeaderID gossip.NodeID
-	var localNodeID gossip.NodeID
-	var term uint64
-
-	accepted := le.applyState(func() bool {
-		// Priority order for deciding leadership:
-		// 1. Higher term always wins
-		// 2. Within the same term:
-		//    a. If we have no leader, accept this one
-		//    b. If timestamp is newer, accept this one
-		//    c. If timestamps are equal, use lexicographical node ID as tiebreaker
-		acceptHeartbeat := false
-		if msg.Term > le.currentTerm {
-			acceptHeartbeat = true
-			le.cluster.Logger().
-				With("senderId", sender.ID.String()).
-				With("senderTerm", msg.Term).
-				With("currentTerm", le.currentTerm).
-				Debug("Accepting heartbeat due to higher term")
-		} else if msg.Term == le.currentTerm {
-			if !le.hasLeader {
-				acceptHeartbeat = true
-				le.cluster.Logger().
-					With("senderId", sender.ID.String()).
-					With("term", msg.Term).
-					Debug("Accepting heartbeat as we have no current leader")
-			} else if msg.LeaderTime.After(le.leaderTime) {
-				acceptHeartbeat = true
-			} else if msg.LeaderTime.Equal(le.leaderTime) && sender.ID.String() < le.leaderID.String() {
-				acceptHeartbeat = true
-				le.cluster.Logger().
-					With("senderId", sender.ID.String()).
-					With("leaderId", le.leaderID.String()).
-					With("term", msg.Term).
-					Debug("Accepting heartbeat due to tie-breaker (lower ID)")
-			}
-		}
-
-		if !acceptHeartbeat {
-			return false
-		}
-
-		wasLeader = le.isLeader
-		prevLeaderID = le.leaderID
-		hadLeader = le.hasLeader
-
-		le.leaderID = sender.ID
-		le.hasLeader = true
-		le.leaderTime = msg.LeaderTime
-		le.lastHeartbeat = time.Now() // Update last heartbeat time based on receipt time
-		le.currentTerm = msg.Term
-		localNodeID = le.cluster.LocalNode().ID
-		le.isLeader = (sender.ID == localNodeID)
-		// Snapshot what the events below need: once the lock is released another
-		// goroutine (e.g. handleNodeStateChange) may change these fields.
-		isLeader = le.isLeader
-		term = le.currentTerm
-		return true
+	var led bool
+	var asked uint64
+	le.applyState(func() bool {
+		led, asked = le.isLeader, le.asked
+		le.heardFrom.add(process{sender.ID, msg.Incarnation}, le.clock().mono, le.config.LeaderTimeout)
+		changed := le.followLocked(sender, msg.Incarnation, msg.Term, msg.LeaderTime)
+		led = led && !le.isLeader
+		return changed
 	})
-
-	if !accepted {
-		return nil
+	if led {
+		le.cluster.Logger().Info("stepping down as leader", "reason", "another leads at a higher term", "leader_id", sender.ID.String())
+		le.releaseVotes(asked)
 	}
-
-	// Events run outside the lock — a handler may call back into the election
-	// (IsLeader and friends), which would deadlock under our writer lock.
-	leaderChanged := !hadLeader || prevLeaderID != sender.ID
-	becameLeader := !wasLeader && isLeader
-	steppedDown := wasLeader && !isLeader
-
-	if steppedDown {
-		le.cluster.Logger().Debug("stepping down as leader due to heartbeat", "sender_id", sender.ID)
-		le.eventHandlers.dispatch(SteppedDownEvent, localNodeID)
-	}
-	if becameLeader {
-		le.cluster.Logger().Warn("became leader unexpectedly via heartbeat from self")
-		le.eventHandlers.dispatch(BecameLeaderEvent, localNodeID)
-	}
-
-	if leaderChanged {
-		le.cluster.Logger().
-			Debug("leader updated via heartbeat", "leaderId", sender.ID.String(), "term", term)
-		le.eventHandlers.dispatch(LeaderElectedEvent, sender.ID)
-	}
-
 	return nil
 }
 
@@ -695,7 +1137,7 @@ func (le *LeaderElection) handleNodeStateChange(node *gossip.Node, prevState gos
 	// Membership changes feed the baseline the moment they happen; the check
 	// interval remains as the clock that advances stability and dwell windows.
 	if le.baseline != nil {
-		le.baseline.Observe(le.getEligibleNodes(), time.Now())
+		le.observe()
 	}
 
 	// A node that announced its departure is a positive signal from outside the
@@ -705,6 +1147,7 @@ func (le *LeaderElection) handleNodeStateChange(node *gossip.Node, prevState gos
 	if node.GetObservedState() == gossip.NodeLeaving && le.baseline != nil &&
 		le.wasEligibleForBaseline(node, prevState) {
 		before := le.baseline.Size()
+		le.members.leave(node.ID)
 		if le.baseline.NoteGracefulDeparture(node.ID) {
 			if after := le.baseline.Size(); after < before {
 				le.cluster.Logger().Info("node left gracefully; quorum baseline reduced",
@@ -718,29 +1161,28 @@ func (le *LeaderElection) handleNodeStateChange(node *gossip.Node, prevState gos
 		}
 	}
 
-	le.lock.RLock()
-	isCurrentLeader := le.hasLeader && (node.ID == le.leaderID)
-	currentLeaderID := le.leaderID
-	currentTerm := le.currentTerm
-	le.lock.RUnlock()
+	if node.GetObservedState() == gossip.NodeAlive {
+		return
+	}
+	if node.ID == le.cluster.LocalNode().ID {
+		le.stepDown("leaving the cluster", nil)
+		return
+	}
 
-	// If the current leader has failed...
-	if isCurrentLeader && node.GetObservedState() != gossip.NodeAlive {
-		le.cluster.Logger().
-			With("leaderId", node.ID.String()).
-			With("currentTerm", currentTerm).
-			Warn("Leader node is down, clearing leader state")
-
-		le.eventHandlers.dispatch(LeaderLostEvent, currentLeaderID)
-
-		le.applyState(func() bool {
-			if !le.hasLeader || le.leaderID != node.ID {
-				return false
-			}
-			le.hasLeader = false
-			le.isLeader = false
-			return true
-		})
+	// If the current leader has failed, look for another. Its vote stands until
+	// it expires: it may be cut off from this node only.
+	lost := le.applyState(func() bool {
+		if !le.hasLeader || le.isLeader || le.leaderID != node.ID {
+			return false
+		}
+		le.cluster.Logger().Warn("Leader node is down, clearing leader state",
+			"leader_id", node.ID.String(), "term", le.currentTerm)
+		le.hasLeader = false
+		le.emit(LeaderLostEvent, node.ID)
+		return true
+	})
+	if lost {
+		le.wakeLoop()
 	}
 }
 
@@ -887,11 +1329,13 @@ func (le *LeaderElection) ForgetNodeLocal(id gossip.NodeID) bool {
 		return false // a node cannot forget itself
 	}
 	if le.cluster.GetNode(id) == nil {
-		return false // unknown here — nothing to forget, no decrement
+		le.cluster.ForgetNode(id) // it may have been heard of
+		return false              // not counted here — no decrement
 	}
 
 	before := le.baseline.Size()
 	discounted := le.baseline.Forget(id)
+	le.members.leave(id)
 	le.cluster.ForgetNode(id)
 
 	if discounted && le.baseline.Size() < before {
@@ -923,6 +1367,7 @@ func (le *LeaderElection) handleForget(sender *gossip.Node, packet *gossip.Packe
 func (le *LeaderElection) ResetQuorumBaseline() {
 	if le.baseline != nil {
 		le.baseline.Reset()
+		le.members.reset()
 	}
 }
 
@@ -936,7 +1381,20 @@ func (le *LeaderElection) SetClusterSize(expected, min int) {
 	if le.baseline != nil {
 		le.baseline.SetFloor(max(expected, 0))
 		le.baseline.Reset()
+		le.members.reset()
 	}
+}
+
+// MinClusterSize returns Config.MinClusterSize, or the value SetClusterSize set: no write that counts on WriteQuorum
+// is ever held by fewer nodes than that.
+func (le *LeaderElection) MinClusterSize() int { return le.minClusterSize() }
+
+// ExpectedClusterSize returns Config.ExpectedClusterSize, or the value SetClusterSize set; zero when unset.
+func (le *LeaderElection) ExpectedClusterSize() int {
+	if le.baseline == nil {
+		return 0
+	}
+	return le.baseline.Floor()
 }
 
 // minClusterSize is Config.MinClusterSize, or the value SetClusterSize set.
@@ -956,13 +1414,29 @@ func (le *LeaderElection) Candidates() []*gossip.Node {
 	return le.getEligibleNodes()
 }
 
-// Term returns the current election term. The term increments on every
-// leadership change, giving a strictly increasing, clock-independent ordering
-// that callers can use for fencing.
+// Term returns the current election term: that of the newest leader this node
+// has heard of or been. A term belongs to one leader, and each leader's is higher
+// than those before it, so callers can use it for fencing. Terms are not
+// consecutive: a new one is the Unix time in milliseconds, or one above the
+// highest known if that is more.
+//
+// The order does not depend on clocks as long as a voter remembers the last
+// term. When so many nodes restart together that none of those voting does, it
+// takes their clocks agreeing to within LeaderTimeout.
 func (le *LeaderElection) Term() uint64 {
 	le.lock.RLock()
 	defer le.lock.RUnlock()
 	return le.currentTerm
+}
+
+// Tenure reports whether this node leads right now, at which term, and since which:
+// a leader may move to a higher term under the lease it has, to bring back a voter
+// that knows of one. It has not ceased to lead then, and nobody else has led since
+// the term it was elected at.
+func (le *LeaderElection) Tenure() (since, term uint64, leading bool) {
+	le.lock.RLock()
+	defer le.lock.RUnlock()
+	return le.since, le.currentTerm, le.leadingLocked()
 }
 
 // GetNodeGroup returns the node group used for leader election, if any

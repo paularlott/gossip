@@ -52,7 +52,10 @@ type Node struct {
 	ApplicationVersion string
 	keyWindow          atomic.Uint32 // the encryption key window the node advertises (0: it reads only the original format)
 	caps               atomic.Uint32 // the capabilities the node advertises (capKeepsConnections, capOneWayOnPooled)
-	mu                 sync.RWMutex  // Protects observedState, lastMessageTime, and address
+	left               bool          // it has announced that it is leaving, and has not been alive since
+	leaveSent          hlc.Timestamp // when it sent the newest message saying so, by its own clock
+	checking           atomic.Bool   // a health check of the node is queued or under way
+	mu                 sync.RWMutex  // Protects observedState, lastMessageTime, address, left and leaveSent
 }
 
 // newNode creates a new node with optional tags
@@ -104,6 +107,29 @@ func (node *Node) DeadOrLeft() bool {
 	node.mu.RLock()
 	defer node.mu.RUnlock()
 	return node.observedState == NodeDead || node.observedState == NodeLeaving
+}
+
+// HasLeft reports whether the node has announced that it is leaving and has not been
+// alive since. It stays so when the node goes from leaving to dead.
+func (node *Node) HasLeft() bool {
+	node.mu.RLock()
+	defer node.mu.RUnlock()
+	return node.left
+}
+
+// metadataKnown reports whether the node's metadata was ever received. Every node has
+// some timestamp on it, also with nothing in it.
+func (node *Node) metadataKnown() bool { return node.metadata.GetTimestamp() != 0 }
+
+// exchangeState is what is told to others about the node.
+func (node *Node) exchangeState() exchangeNodeState {
+	node.mu.RLock()
+	s := exchangeNodeState{ID: node.ID, AdvertiseAddr: node.advertiseAddr, State: node.observedState, StateTimestamp: node.observedStateTime, Left: node.left}
+	node.mu.RUnlock()
+	if ts := node.metadata.GetTimestamp(); ts != 0 {
+		s.Metadata, s.MetadataTimestamp = node.metadata.GetAll(), ts
+	}
+	return s
 }
 
 func (node *Node) Alive() bool {
@@ -188,6 +214,39 @@ func (node *Node) updateAdvertisedAddr(addr string) bool {
 	node.advertiseAddr = addr
 	node.address.Clear()
 	return true
+}
+
+// noteLeavingLocked keeps track of an announced departure through a change to newState, and reports whether to make
+// that change at all: a node that left and has been moved to dead since does not go back to leaving, however often it
+// says so (it left the cluster but still runs), or it would never be retired. Caller holds mu.
+func (node *Node) noteLeavingLocked(newState NodeState) bool {
+	switch newState {
+	case NodeLeaving:
+		if node.left && node.observedState == NodeDead {
+			return false
+		}
+		node.left = true
+	case NodeAlive:
+		node.left, node.leaveSent = false, 0
+	}
+	return true
+}
+
+// saidLeaving records a message in which the node says that it is leaving.
+func (node *Node) saidLeaving(sent hlc.Timestamp) {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	if sent.After(node.leaveSent) {
+		node.leaveSent = sent
+	}
+}
+
+// saidBeforeLeaving reports whether a message sent then is older than the node's announcement that it is leaving.
+// Messages take different ways through the cluster, so one from before can arrive after it.
+func (node *Node) saidBeforeLeaving(sent hlc.Timestamp) bool {
+	node.mu.RLock()
+	defer node.mu.RUnlock()
+	return sent.Before(node.leaveSent)
 }
 
 // GetObservedStateTime returns the timestamp associated with the current observed state.

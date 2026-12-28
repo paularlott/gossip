@@ -39,6 +39,7 @@ const (
 	// per election via its Config).
 	LeaderHeartbeatMsg  MessageType = ReservedMsgsStart + 1
 	LeaderForgetMessage MessageType = ReservedMsgsStart + 2
+	LeaderVoteMsg       MessageType = ReservedMsgsStart + 3
 
 	// lock — distributed lock pool protocol.
 	LockAcquireMsg       MessageType = ReservedMsgsStart + 10
@@ -48,6 +49,7 @@ const (
 	LockReplicaPushMsg   MessageType = ReservedMsgsStart + 14
 	LockReplicaGossipMsg MessageType = ReservedMsgsStart + 15
 	LockStateQueryMsg    MessageType = ReservedMsgsStart + 16
+	LockCancelMsg        MessageType = ReservedMsgsStart + 17
 
 	// kv — replicated KV store protocol.
 	KVWritePushMsg MessageType = ReservedMsgsStart + 20
@@ -311,6 +313,12 @@ type exchangeNodeState struct {
 	AdvertiseAddr  string        `msgpack:"addr" json:"addr"`
 	State          NodeState     `msgpack:"s" json:"s"`
 	StateTimestamp hlc.Timestamp `msgpack:"sct" json:"sct"`
+
+	// For those that cannot reach the node to ask, or not any more: its metadata, if
+	// known, and whether it has announced that it is leaving.
+	Metadata          map[string]interface{} `msgpack:"md,omitempty" json:"md,omitempty"`
+	MetadataTimestamp hlc.Timestamp          `msgpack:"mdts,omitempty" json:"mdts,omitempty"`
+	Left              bool                   `msgpack:"left,omitempty" json:"left,omitempty"`
 }
 
 type metadataUpdateMessage struct {
@@ -337,4 +345,5 @@ type pongMessage struct {
 	NodeState         NodeState              `msgpack:"state" json:"state"`
 	KeyWindow         uint32                 `msgpack:"kw,omitempty" json:"kw,omitempty"`
 	Caps              uint32                 `msgpack:"cp,omitempty" json:"cp,omitempty"` // capabilities of the sender (capKeepsConnections)
+	Incarnation       uint64                 `msgpack:"inc,omitempty" json:"inc,omitempty"`
 }

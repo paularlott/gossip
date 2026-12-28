@@ -122,6 +122,7 @@ func TestEveryStepDownRelinquishes(t *testing.T) {
 	lapsed := func(t *testing.T, fc *fakeCluster, why string) {
 		t.Helper()
 		waitFor(t, time.Second, "the owner to step down ("+why+")", func() bool { return !fc.nodes[0].m.IsOwner(1) })
+		fc.nodes[0].m.wg.Wait() // it stops leading before it tells the others, and after a fence it does both in the background
 		for _, f := range fc.nodes[1:] {
 			if o, ok := f.m.Owner(1); ok {
 				t.Errorf("%s: node %s still believes in owner %s", why, f.id, o)
@@ -387,6 +388,7 @@ func TestFollowerTrailingTheOwnerStopsReading(t *testing.T) {
 		hb()
 		return f.store.state(1).Committed.Seq == 6
 	})
+	f.m.wg.Wait() // the Store holds the data a moment before the Manager counts it as applied
 	if !f.m.CanRead(1) {
 		t.Error("a follower that caught up cannot read")
 	}
@@ -404,7 +406,8 @@ func TestFollowerTrailingTheOwnerStopsReading(t *testing.T) {
 // --- 5. claims only when caught up -------------------------------------------------------------------------------------
 
 func TestClaimOnlyWhenCaughtUp(t *testing.T) {
-	fc := newFakeCluster(t, 3, 3, nil)
+	// The owner must not look dead during the test, however slow the machine.
+	fc := newFakeCluster(t, 3, 3, func(_ int, c *Config) { c.OwnerTimeout = 10 * time.Second })
 	fc.attach()
 	n := fc.nodes[0]
 	n.m.ready.Store(true)
@@ -425,6 +428,7 @@ func TestClaimOnlyWhenCaughtUp(t *testing.T) {
 	if _, ok := n.m.claimDue(p, cands); ok {
 		t.Error("claims while behind the owner")
 	}
+	n.m.wg.Wait() // the heartbeat's own work, which would start a catch-up if it ended after the flag is cleared below
 	n.store.seedCommitted(p, 5, e)
 	n.m.refresh(p, n.store.state(p))
 	if _, ok := n.m.claimDue(p, cands); ok {
@@ -435,11 +439,12 @@ func TestClaimOnlyWhenCaughtUp(t *testing.T) {
 		t.Errorf("a caught-up rank 0 does not claim: %v %v", o, ok)
 	}
 	// A commit notice beyond it (which a node under load is always a moment behind) does not stop the claim; a
-	// heartbeat does.
+	// heartbeat does. The notice starts a catch-up, and there is no claim while that runs, so wait for it to end.
 	n.m.handleCommit(nid(2), &commitMsg{Size: 3, P: p, Epoch: e, Committed: Pos{Epoch: e, Seq: 6}})
-	if _, ok := n.m.claimDue(p, cands); !ok {
-		t.Error("a commit notice stopped the claim")
-	}
+	waitFor(t, time.Second, "the claim to be due again after a commit notice", func() bool {
+		_, ok := n.m.claimDue(p, cands)
+		return ok
+	})
 }
 
 // --- 6. load isolation -------------------------------------------------------------------------------------------------

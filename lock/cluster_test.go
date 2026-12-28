@@ -42,7 +42,8 @@ func TestOneLeaderElectedAndLocksWork(t *testing.T) {
 
 	// The election term reaches the lock table, so fencing tokens carry it.
 	require.NotZero(t, ldr.election.Term(), "the term never advanced")
-	require.Equal(t, ldr.election.Term(), lk.Token().Term, "token %s does not carry the election term", lk.Token())
+	since, _, _ := ldr.election.Tenure()
+	require.Equal(t, since, lk.Token().Term, "token %s does not carry the election term", lk.Token())
 
 	for _, n := range nodes {
 		held, owner, tok, _, err := n.pool.Query("shared")
@@ -182,10 +183,11 @@ func TestExclusionDuringMembershipChurn(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 
-	// One worker per node: ownership is per-node, so one worker each keeps
-	// node-level and worker-level ownership identical and any overlap the
-	// monitor sees is a genuine cross-node breach.
-	for _, n := range nodes {
+	// Two workers on each node: they exclude each other like those of different
+	// nodes.
+	for w := range 2 * len(nodes) {
+		n := nodes[w/2]
+		who := fmt.Sprintf("%s/%d", n.Label, w%2)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -205,9 +207,9 @@ func TestExclusionDuringMembershipChurn(t *testing.T) {
 					continue
 				}
 				acquired.Add(1)
-				if mon.enter(key, n.Label, lk.Token()) {
+				if mon.enter(key, who, lk.Token()) {
 					time.Sleep(2 * time.Millisecond)
-					mon.exit(key, n.Label)
+					mon.exit(key, who)
 				}
 				lk.Release()
 			}

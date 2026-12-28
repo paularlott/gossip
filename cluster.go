@@ -3,9 +3,11 @@ package gossip
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +35,7 @@ type Cluster struct {
 	transport            Transport
 	nodes                *nodeList
 	localNode            *Node
+	incarnation          uint64
 	handlers             *handlerRegistry
 	broadcastQueue       chan *broadcastQItem
 	metadataGossipTicker *time.Ticker
@@ -53,6 +56,10 @@ type Cluster struct {
 	// contacting us again (a join either way) clears it.
 	forgottenMu sync.Mutex
 	forgotten   map[NodeID]time.Time
+
+	// unmet holds the nodes that others report alive and that have not been joined yet, with when that was last
+	// said. They are not in the node list. Guarded by forgottenMu.
+	unmet map[NodeID]time.Time
 }
 
 type broadcastQItem struct {
@@ -128,6 +135,7 @@ func NewCluster(config *Config) (*Cluster, error) {
 		shutdownContext:     ctx,
 		msgHistory:          newMessageHistory(config),
 		localNode:           newNodeWithTags(NodeID(u), config.AdvertiseAddr, config.Tags),
+		incarnation:         newIncarnation(time.Now()),
 		handlers:            newHandlerRegistry(),
 		broadcastQueue:      make(chan *broadcastQItem, config.SendQueueSize),
 		gossipEventHandlers: NewEventHandlers[GossipHandler](),
@@ -382,9 +390,9 @@ func (c *Cluster) joinPeer(peerAddr string) {
 	c.logger.Debug("received join reply", "peer_id", joinReply.NodeID.String(), "peer_tags", joinReply.Tags)
 
 	// Create node with tags from join reply: the node answered us itself, so it is not forgotten
-	c.remembered(joinReply.NodeID)
 	node = newNodeWithTags(joinReply.NodeID, joinReply.AdvertiseAddr, joinReply.Tags)
 	node = c.nodes.addIfNotExists(node)
+	c.remembered(joinReply.NodeID)
 	// A node already known (from before it moved, or from the list of another node's join reply, which may be out of
 	// date) has just told us its address itself.
 	c.learnAddress(node, joinReply.AdvertiseAddr)
@@ -463,6 +471,7 @@ func (c *Cluster) peerRecoveryManager() {
 			select {
 			case <-c.peerRecoveryTicker.C:
 				c.checkPeerConnectivity()
+				c.healthMonitor.retryLongDeadNodes()
 			case <-c.shutdownContext.Done():
 				return
 			}
@@ -614,6 +623,11 @@ func (c *Cluster) handleIncomingPacket(packet *Packet) {
 	senderNode := c.nodes.get(packet.SenderID)
 	if senderNode != nil {
 		senderNode.updateLastActivity()
+
+		// A request comes straight from its sender, unlike what is gossiped.
+		if packet.awaitingReply() && senderNode.GetObservedState() == NodeDead {
+			c.healthMonitor.heardFromDead(senderNode)
+		}
 	}
 
 	// Forward packets to nodes with matching tags. Requests awaiting a reply
@@ -735,19 +749,15 @@ func (c *Cluster) exchangeState(nodes []*Node, exclude []NodeID) {
 	// Create the state exchange message
 	var peerStates []exchangeNodeState
 	for _, n := range randomNodes {
-		state, stateTS := n.GetStateSnapshot()
-		peerStates = append(peerStates, exchangeNodeState{
-			ID:             n.ID,
-			AdvertiseAddr:  n.AdvertisedAddr(),
-			State:          state,
-			StateTimestamp: stateTS,
-		})
+		peerStates = append(peerStates, n.exchangeState())
 	}
+	c.fitStates(peerStates)
 
 	for _, node := range nodes {
 		var peerResponseStates []exchangeNodeState
 
 		// Exchange state with the peer
+		asked, since := node.GetStateSnapshot()
 		err := c.sendToWithResponse(
 			node,
 			pushPullStateMsg,
@@ -756,7 +766,9 @@ func (c *Cluster) exchangeState(nodes []*Node, exclude []NodeID) {
 		)
 		if err != nil {
 			c.logger.Warn("failed to exchange state with node", "node_id", node.ID.String())
-			c.nodes.updateState(node.ID, NodeSuspect)
+			if asked == NodeAlive {
+				c.nodes.updateStateIfUnchanged(node.ID, NodeSuspect, since) // it may have said that it is leaving
+			}
 		} else {
 			if node.GetObservedState() == NodeSuspect {
 				c.nodes.updateState(node.ID, NodeAlive)
@@ -765,6 +777,59 @@ func (c *Cluster) exchangeState(nodes []*Node, exclude []NodeID) {
 			node.updateLastActivity()
 
 			c.combineStates(peerResponseStates)
+		}
+	}
+}
+
+// fitStates leaves metadata out of what is told to another node when it would not fit in
+// a packet: one that is too large is refused, and the sender would take the other for
+// unwell. A state without metadata, or its timestamp, says that nothing is told of it.
+//
+// Live nodes go without before the others, who cannot be asked any more. They come first
+// in one round of four all the same, and the order is otherwise random each time, so that
+// all are told in time however much the others have. What does not fit in even alone is
+// left out always.
+func (c *Cluster) fitStates(states []exchangeNodeState) {
+	limit := c.config.TCPMaxPacketSize
+	if limit <= 0 {
+		limit = readBoundedBodyFallback
+	}
+	limit -= limit / 8 // for the header, encryption and what the codec puts between them
+	size := func(v any) int {
+		data, err := c.config.MsgCodec.Marshal(v)
+		if err != nil {
+			return 0 // sending it will say so
+		}
+		return len(data)
+	}
+	if size(&states) <= limit {
+		return
+	}
+
+	full := slices.Clone(states)
+	for i := range states {
+		states[i].Metadata, states[i].MetadataTimestamp = nil, 0
+	}
+	left := limit - size(&states)
+	order := rand.Perm(len(states))
+	if rand.Intn(4) != 0 {
+		slices.SortStableFunc(order, func(a, b int) int {
+			live := func(i int) int {
+				if states[i].State == NodeAlive {
+					return 1
+				}
+				return 0
+			}
+			return live(a) - live(b)
+		})
+	}
+	for _, i := range order {
+		if full[i].MetadataTimestamp == 0 {
+			continue
+		}
+		if more := size(&full[i]) - size(&states[i]); more <= left {
+			states[i] = full[i]
+			left -= more
 		}
 	}
 }
@@ -788,12 +853,17 @@ func (c *Cluster) combineStates(remoteStates []exchangeNodeState) {
 				node.mu.Lock()
 				node.observedState = state.State
 				node.observedStateTime = state.StateTimestamp
+				node.left = state.Left || state.State == NodeLeaving
 				node.mu.Unlock()
+				if state.MetadataTimestamp != 0 {
+					node.metadata.update(state.Metadata, state.MetadataTimestamp, false)
+				}
 				c.nodes.addOrUpdate(node)
 				continue
 			}
 
 			// For alive nodes, attempt to join them
+			c.noteUnmet(state.ID)
 			req := &joinRequest{
 				nodeAddr: state.AdvertiseAddr,
 			}
@@ -806,6 +876,12 @@ func (c *Cluster) combineStates(remoteStates []exchangeNodeState) {
 		} else {
 			// Node exists locally, need to merge states intelligently
 			c.logger.Trace("merging state for existing node", "node_id", state.ID.String())
+
+			// What others know of its metadata is taken if it is later than what it has told us itself:
+			// the timestamp is its own, and this node may be out of its reach since.
+			if state.MetadataTimestamp != 0 && localNode.metadata.update(state.Metadata, state.MetadataTimestamp, false) {
+				c.nodes.notifyMetadataChanged(localNode)
+			}
 
 			// Don't update advertise addresses from state exchange gossip.
 			// State exchange is secondhand information — node A tells us about
@@ -821,14 +897,16 @@ func (c *Cluster) combineStates(remoteStates []exchangeNodeState) {
 			}
 
 			// If the remote state timestamp is newer then we need to consider what's being reported
-			if state.StateTimestamp.After(currentTS) && state.State != currentState {
+			// Of a dead node the later news is taken also when it was dead before: it may have left then, and
+			// come back since and crashed, or the other way round.
+			if state.StateTimestamp.After(currentTS) && (state.State != currentState || state.State == NodeDead) {
 				// Accept state transitions when remote has newer information.
 				// For Alive/Suspect transitions from Dead, also attempt a join to
 				// re-establish a direct connection with the recovered node.
 				if state.State == NodeAlive || state.State == NodeSuspect {
 					if currentState == NodeDead || currentState == NodeLeaving {
 						// Node recovered according to a peer with newer info - accept and re-join
-						c.nodes.updateStateWithTimestamp(localNode.ID, state.State, state.StateTimestamp)
+						c.nodes.updateStateWithTimestamp(localNode.ID, state.State, state.StateTimestamp, state.Left)
 						c.logger.Debug("node recovered via state exchange", "node_id", state.ID.String(), "new_state", state.State.String())
 
 						req := &joinRequest{nodeAddr: state.AdvertiseAddr}
@@ -839,7 +917,7 @@ func (c *Cluster) combineStates(remoteStates []exchangeNodeState) {
 					}
 				} else {
 					// Accept transitions to Leaving or Dead
-					c.nodes.updateStateWithTimestamp(localNode.ID, state.State, state.StateTimestamp)
+					c.nodes.updateStateWithTimestamp(localNode.ID, state.State, state.StateTimestamp, state.Left)
 				}
 			}
 		}
@@ -963,6 +1041,26 @@ func (c *Cluster) NumNodes() int {
 	return c.nodes.getAliveCount() + c.nodes.getSuspectCount() + c.nodes.getLeavingCount() + c.nodes.getDeadCount()
 }
 
+// newIncarnation numbers a life of a node: the start time, in its upper bits so
+// that a later life has a higher number, and random bits to keep two apart that
+// started together.
+func newIncarnation(now time.Time) uint64 {
+	const random = 20
+	return uint64(max(now.UnixMilli(), 1))<<random | uint64(rand.Int63n(1<<random))
+}
+
+// Incarnation identifies this run of the node: a process that is restarted, or
+// a second one started with the same NodeID, has another. Protocols that have to
+// tell those apart send it along. A later one is higher as long as the node's
+// clock was not set back in between, so a higher number does mean a later start
+// while a lower one proves nothing.
+func (c *Cluster) Incarnation() uint64 { return c.incarnation }
+
+// MaxPacketSize returns Config.TCPMaxPacketSize, the largest message that can be
+// exchanged, for protocols that split what does not fit. Zero means that there
+// is no limit.
+func (c *Cluster) MaxPacketSize() int { return c.config.TCPMaxPacketSize }
+
 // DeadNodeTimeout returns how long a suspect node is given before it is declared
 // dead. Useful for deriving timings that must outlast failure detection, such as
 // how long a membership count should be steady before it is trusted.
@@ -976,6 +1074,26 @@ func (c *Cluster) NodeRetentionTime() time.Duration {
 	return c.config.NodeRetentionTime
 }
 
+// AskNode asks a node directly whether it is alive, whatever this node takes it for,
+// and within ctx. It is for those who are about to act on a node's death: that may be
+// news from others, which cannot reach it though this one can. A node that answers is
+// alive in this node's view from then on, so that its death, if it does die, is an event
+// again. incarnation tells which process answered (see Incarnation), zero if it is of a
+// version that does not say. A node that says it is leaving counts as not alive.
+func (c *Cluster) AskNode(ctx context.Context, id NodeID) (incarnation uint64, alive bool) {
+	node := c.nodes.get(id)
+	if node == nil {
+		return 0, false
+	}
+	state, since := node.GetStateSnapshot()
+	pong := c.healthMonitor.pingNode(ctx, node)
+	if pong == nil {
+		return 0, false
+	}
+	c.healthMonitor.answered(node, pong, state, since)
+	return pong.Incarnation, pong.NodeState == NodeAlive
+}
+
 // ForgetNode drops a node from the local node list entirely, discarding any
 // tombstone for it.
 //
@@ -985,7 +1103,8 @@ func (c *Cluster) NodeRetentionTime() time.Duration {
 // asserts, from outside the cluster, that the node is genuinely gone — which lets
 // quorum shrink safely in a way the cluster cannot infer on its own.
 //
-// The local node cannot be forgotten. Returns true if a node was removed.
+// The local node cannot be forgotten. Returns true if a node was removed. One that this
+// node has only heard of (UnknownNodes) is forgotten too, but was not there to remove.
 //
 // Note this only affects the local view. Other nodes retain their own tombstones
 // until they are told, or until NodeRetentionTime elapses, so call it on each
@@ -994,17 +1113,58 @@ func (c *Cluster) ForgetNode(id NodeID) bool {
 	if id == c.localNode.ID {
 		return false
 	}
-	if c.nodes.get(id) == nil {
+	known := c.nodes.get(id) != nil
+	c.forgottenMu.Lock()
+	if _, heard := c.unmet[id]; !known && !heard {
+		c.forgottenMu.Unlock()
 		return false
 	}
-	c.forgottenMu.Lock()
+	delete(c.unmet, id)
 	if c.forgotten == nil {
 		c.forgotten = map[NodeID]time.Time{}
 	}
 	c.forgotten[id] = time.Now()
 	c.forgottenMu.Unlock()
 	c.nodes.remove(id)
-	return true
+	return known
+}
+
+// noteUnmet records that others report a node alive that is not in the node list.
+func (c *Cluster) noteUnmet(id NodeID) {
+	c.forgottenMu.Lock()
+	defer c.forgottenMu.Unlock()
+	if c.unmet == nil {
+		c.unmet = map[NodeID]time.Time{}
+	}
+	c.unmet[id] = time.Now()
+}
+
+// UnknownNodes returns the nodes that this one knows to exist without knowing what
+// they are, that is their metadata: others report them, but they have not been in
+// touch with this node, perhaps because it cannot reach them. Whoever has to know all
+// the nodes of a kind cannot tell whether these are among them. It leaves out those
+// that have left the cluster or were forgotten.
+func (c *Cluster) UnknownNodes() []NodeID {
+	// In this order: a node is in the node list before it is taken out of unmet.
+	c.pruneUnmet()
+	c.forgottenMu.Lock()
+	ids := slices.Collect(maps.Keys(c.unmet))
+	c.forgottenMu.Unlock()
+	for _, n := range c.nodes.getAll() {
+		if n.ID != c.localNode.ID && !n.HasLeft() && !n.metadataKnown() && !slices.Contains(ids, n.ID) {
+			ids = append(ids, n.ID)
+		}
+	}
+	return ids
+}
+
+// pruneUnmet drops the nodes that have been met by now, or not heard of for long.
+func (c *Cluster) pruneUnmet() {
+	c.forgottenMu.Lock()
+	defer c.forgottenMu.Unlock()
+	maps.DeleteFunc(c.unmet, func(id NodeID, at time.Time) bool {
+		return c.nodes.get(id) != nil || time.Since(at) > c.config.NodeRetentionTime
+	})
 }
 
 // isForgotten reports whether ForgetNode dropped id within NodeRetentionTime: until then other nodes may still
@@ -1020,10 +1180,12 @@ func (c *Cluster) isForgotten(id NodeID) bool {
 	return ok
 }
 
-// remembered clears a forgotten node: it contacted us itself, so it is back.
+// remembered is called when a node has contacted us itself, once it is in the node list:
+// it is not forgotten any more, nor only heard of.
 func (c *Cluster) remembered(id NodeID) {
 	c.forgottenMu.Lock()
 	delete(c.forgotten, id)
+	delete(c.unmet, id)
 	c.forgottenMu.Unlock()
 }
 
@@ -1300,6 +1462,7 @@ func (c *Cluster) nodeCleanupManager() {
 
 func (c *Cluster) cleanupNodes() {
 	now := time.Now()
+	c.pruneUnmet()
 
 	// Get all leaving and dead nodes
 	leavingNodes := c.nodes.getAllInStates([]NodeState{NodeLeaving})
@@ -1307,8 +1470,10 @@ func (c *Cluster) cleanupNodes() {
 
 	// Move old leaving nodes to dead
 	for _, node := range leavingNodes {
-		if now.Sub(node.GetObservedStateTime().Time()) > c.config.LeavingNodeTimeout {
-			c.nodes.updateState(node.ID, NodeDead)
+		if state, left := node.GetStateSnapshot(); state == NodeLeaving && now.Sub(left.Time()) > c.config.LeavingNodeTimeout {
+			// This is news from when it left. Dated now it would override what others have
+			// learnt since, that it came back and crashed.
+			c.nodes.updateStateWithTimestamp(node.ID, NodeDead, left+1, true)
 			c.logger.Debug("moved leaving node to dead", "node_id", node.ID.String())
 		}
 	}

@@ -10,6 +10,7 @@ package clustertest
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"testing"
@@ -24,14 +25,30 @@ import (
 )
 
 // FreeAddr returns a loopback address whose port is free at the time of the
-// call. It is only a hint: the port is released before it is returned.
+// call. It is only a hint: the port is released before it is returned. It is
+// below the ports the system gives to outgoing connections: one of those could
+// take a node's port while the node is down.
 func FreeAddr(t testing.TB) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := l.Addr().String()
-	require.NoError(t, l.Close())
-	return addr
+	if inMemory {
+		return memoryAddr()
+	}
+	for range 100 {
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(12000))
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		// A node listens on UDP as well, where another program may have the port.
+		u, err := net.ListenPacket("udp", addr)
+		require.NoError(t, l.Close())
+		if err == nil {
+			require.NoError(t, u.Close())
+			return addr
+		}
+	}
+	require.FailNow(t, "no address is free for both TCP and UDP")
+	return ""
 }
 
 // Option customises the nodes made by NewNode and Build.
@@ -106,7 +123,13 @@ func start(t testing.TB, label string, i int, s *settings) *Node {
 		fn(cfg)
 	}
 
-	ft := faultnet.New(gossip.NewSocketTransport(cfg), 1)
+	var inner gossip.Transport
+	if inMemory {
+		inner = &memoryTransport{addr: cfg.AdvertiseAddr, ch: make(chan *gossip.Packet, 256)}
+	} else {
+		inner = gossip.NewSocketTransport(cfg)
+	}
+	ft := faultnet.New(inner, 1)
 	cfg.Transport = ft
 
 	c, err := gossip.NewCluster(cfg)

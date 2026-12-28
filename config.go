@@ -38,8 +38,8 @@ type Config struct {
 	TCPDialTimeout           time.Duration           // TCPDialTimeout is the duration to wait for a TCP connection to be established
 	TCPDeadline              time.Duration           // TCPDeadline is the duration to wait for a TCP operation to complete
 	StreamIdleTimeout        time.Duration           // StreamIdleTimeout is how long a stream may wait for its next frame
-	TCPPoolSize              int                     // TCPPoolSize is the number of idle request/response connections kept per peer for reuse; 0 disables reuse
-	TCPIdleTimeout           time.Duration           // TCPIdleTimeout is how long a server keeps an idle request/response connection open; clients reuse a pooled connection for at most half of it
+	TCPPoolSize              int                     // TCPPoolSize is the number of idle request/response connections kept per peer for reuse, more for a few seconds after a burst that needed them; 0 disables reuse
+	TCPIdleTimeout           time.Duration           // TCPIdleTimeout is how long a server keeps an idle request/response connection open; clients close a pooled connection after half of it
 	UDPDeadline              time.Duration           // UDPDeadline is the duration to wait for a UDP operation to complete
 	UDPMaxPacketSize         int                     // UDPMaxSize is the maximum size of a UDP packet in bytes
 	TCPMaxPacketSize         int                     // TCPMaxSize is the maximum size of a TCP packet in bytes
@@ -65,13 +65,13 @@ type Config struct {
 	SuspectTimeout           time.Duration           // Time before marking node suspect (e.g., 1.5s)
 	SuspectRetryInterval     time.Duration           // How often to retry suspect nodes (e.g., 1s)
 	DeadNodeTimeout          time.Duration           // Time before marking suspect node as dead (e.g., 15s)
-	DeadNodeRetryInterval    time.Duration           // How often to retry dead nodes
-	MaxDeadNodeRetryTime     time.Duration           // Stop retrying dead nodes after this time
-	HealthWorkerPoolSize     int                     // Number of workers for health checks (e.g., 4)
+	DeadNodeRetryInterval    time.Duration           // How often to ping dead nodes, which bounds how long a healed partition goes unnoticed (e.g., 5s)
+	MaxDeadNodeRetryTime     time.Duration           // Ping nodes dead for longer than this only every PeerRecoveryInterval
+	HealthWorkerPoolSize     int                     // Number of workers for health checks (e.g., 4), and again as many for pinging dead nodes
 	HealthCheckQueueDepth    int                     // Queue depth for health check tasks (e.g., 256)
 	JoinQueueSize            int                     // Queue depth for joining tasks (e.g., 100)
 	NumJoinWorkers           int                     // Number of workers for joining tasks (e.g., 2 - 3)
-	PeerRecoveryInterval     time.Duration           // How often to check peer connectivity (default: 30s)
+	PeerRecoveryInterval     time.Duration           // How often to check peer connectivity, and to ping nodes that have been dead for long (default: 30s)
 	InsecureSkipVerify       bool                    // Skip TLS certificate verification for HTTPS connections
 
 	DialFunc   func(ctx context.Context, network, addr string) (net.Conn, error) // Custom dial function for TCP connections by the socket and HTTP transports (e.g. tsnet.Server.Dial), defaults to net.Dialer with TCPDialTimeout
@@ -130,8 +130,8 @@ func DefaultConfig() *Config {
 		SuspectTimeout:           1500 * time.Millisecond,
 		SuspectRetryInterval:     1 * time.Second,
 		DeadNodeTimeout:          15 * time.Second,
-		DeadNodeRetryInterval:    30 * time.Second, // Retry dead nodes every 30s
-		MaxDeadNodeRetryTime:     10 * time.Minute, // Stop trying after 10 minutes
+		DeadNodeRetryInterval:    5 * time.Second,
+		MaxDeadNodeRetryTime:     10 * time.Minute,
 		HealthWorkerPoolSize:     4,
 		HealthCheckQueueDepth:    256,
 		JoinQueueSize:            100,

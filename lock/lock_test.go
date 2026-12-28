@@ -33,7 +33,42 @@ type fakeLeadership struct {
 	term       uint64
 	watcher    func(isLeader bool, term uint64)
 	candidates []*gossip.Node
+	size       int // of the group; zero for the candidates and this node
+	members    []gossip.NodeID
+	unknown    []gossip.NodeID
+	settled    bool
+	min        int // MinClusterSize
+	expected   int // ExpectedClusterSize
 }
+
+func (f *fakeLeadership) ExpectedClusterSize() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.expected
+}
+
+func (f *fakeLeadership) MinClusterSize() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.min
+}
+
+func (f *fakeLeadership) BaselineSize() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.size > 0 {
+		return f.size
+	}
+	return len(f.candidates) + 1
+}
+
+func (f *fakeLeadership) Members() (ids, unknown []gossip.NodeID, settled bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.members, f.unknown, f.settled
+}
+
+func (f *fakeLeadership) WriteQuorum() int { return max(f.BaselineSize()/2+1, f.MinClusterSize()) }
 
 func (f *fakeLeadership) HasLeader() bool {
 	f.mu.Lock()
@@ -192,13 +227,13 @@ func setNow(tbl *table, now func() time.Time) {
 func wireGrant(key string, tok Token, owner gossip.NodeID, ttl time.Duration) replicaEntry {
 	return replicaEntry{
 		Key: key, Owner: owner, Token: tok, Held: true,
-		ExpiresAtMs: time.Now().Add(ttl).UnixMilli(),
+		Version: tok, RemainingMs: ttl.Milliseconds(),
 	}
 }
 
 // wireTomb builds a wire entry for a release.
 func wireTomb(key string, tok Token) replicaEntry {
-	return replicaEntry{Key: key, Token: tok, Held: false, ReleasedAtMs: time.Now().UnixMilli()}
+	return replicaEntry{Key: key, Token: tok, Held: false}
 }
 
 // --- Token ---
@@ -277,8 +312,28 @@ func TestConfigNormalisesBadValues(t *testing.T) {
 	if got.WriteReplicas != d.WriteReplicas {
 		t.Errorf("non-positive WriteReplicas should default to %d, got %d", d.WriteReplicas, got.WriteReplicas)
 	}
+	if got.RecoveryTimeout != 0 || d.RecoveryTimeout != 0 {
+		t.Errorf("a leader must not serve without knowing the locks unless told to, got %v", got.RecoveryTimeout)
+	}
 	if got.Name != "default" {
 		t.Errorf("empty name should default, got %q", got.Name)
+	}
+}
+
+func TestLongestWaitOfARecovery(t *testing.T) {
+	for _, tc := range []struct {
+		max, timeout, want time.Duration
+		safe               bool
+	}{
+		{time.Minute, 0, 66 * time.Second, true},
+		{time.Minute, 5 * time.Second, 5 * time.Second, false},
+		{time.Minute, time.Minute, time.Minute, false},
+		{time.Minute, time.Hour, 66 * time.Second, true}, // no use in waiting for longer
+	} {
+		d, safe := (&Config{MaxTTL: tc.max, RecoveryTimeout: tc.timeout}).validate().maxWait()
+		if d != tc.want || safe != tc.safe {
+			t.Errorf("%+v: got %v, %v", tc, d, safe)
+		}
 	}
 }
 
@@ -289,41 +344,32 @@ func TestConfigMaxTTLRaisedToMinTTL(t *testing.T) {
 	}
 }
 
-func TestChunkEntries(t *testing.T) {
-	mk := func(n int) []replicaEntry {
-		out := make([]replicaEntry, n)
-		for i := range out {
-			out[i] = replicaEntry{Key: fmt.Sprintf("k%d", i)}
+func TestSplitBySize(t *testing.T) {
+	entries := make([]replicaEntry, 10)
+	for i := range entries {
+		entries[i].Key = fmt.Sprintf("k%d", i)
+	}
+	each := entrySize("k0")
+	for _, tc := range []struct {
+		limit int
+		want  []int
+	}{
+		{100 * each, []int{10}},
+		{10 * each, []int{10}},
+		{4 * each, []int{4, 4, 2}},
+		{4*each - 1, []int{3, 3, 3, 1}},
+		{1, []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}}, // what is too big for a message still has to go
+	} {
+		var sizes []int
+		var got []replicaEntry
+		for _, part := range splitBySize(entries, tc.limit) {
+			sizes = append(sizes, len(part))
+			got = append(got, part...)
 		}
-		return out
+		require.Equal(t, tc.want, sizes, "limit %d", tc.limit)
+		require.Equal(t, entries, got)
 	}
-
-	// Fits one batch.
-	got := chunkEntries(mk(3), 5)
-	if len(got) != 1 || len(got[0]) != 3 {
-		t.Errorf("small set should be a single batch, got %d batches", len(got))
-	}
-
-	// Splits on the boundary.
-	got = chunkEntries(mk(7), 3)
-	if len(got) != 3 || len(got[0]) != 3 || len(got[1]) != 3 || len(got[2]) != 1 {
-		t.Errorf("7 entries at 3 per packet should be 3+3+1, got %+v", got)
-	}
-
-	// Non-positive per means one batch.
-	got = chunkEntries(mk(9), 0)
-	if len(got) != 1 || len(got[0]) != 9 {
-		t.Errorf("per<=0 should not split, got %d batches", len(got))
-	}
-
-	// Nothing lost.
-	total := 0
-	for _, b := range chunkEntries(mk(10), 4) {
-		total += len(b)
-	}
-	if total != 10 {
-		t.Errorf("chunking lost entries: %d of 10", total)
-	}
+	require.Empty(t, splitBySize(nil, 100))
 }
 
 // --- table: happy paths ---
@@ -385,25 +431,38 @@ func TestTableTokensIncreaseWithinTerm(t *testing.T) {
 	}
 }
 
-func TestTableSameOwnerReacquireKeepsToken(t *testing.T) {
+// A lock belongs to one acquisition. The node that has it is kept out like any
+// other, while a repeat of the request it was granted to gets the same answer.
+func TestTableAcquisitionIsTheOwner(t *testing.T) {
 	tbl := newTable(30 * time.Second)
 	defer tbl.close()
 	serve(tbl, 1)
+	now := time.Now()
+	setNow(tbl, func() time.Time { return now })
 
-	owner := gossip.NodeID(uuid.New())
+	c := claim{owner: gossip.NodeID(uuid.New()), id: 7}
+	first, granted, _ := tbl.acquireAs("k", c, 10*time.Second)
+	require.True(t, granted)
+	_, granted, _ = tbl.tryAcquire("k", c.owner, 10*time.Second)
+	require.False(t, granted, "another acquisition by the same node")
 
-	first, _, _ := tbl.tryAcquire("k", owner, 1*time.Second)
-	second, granted, _ := tbl.tryAcquire("k", owner, 10*time.Second)
+	setNow(tbl, func() time.Time { return now.Add(4 * time.Second) })
+	again, granted, _ := tbl.acquireAs("k", c, 10*time.Second)
+	require.True(t, granted)
+	require.Equal(t, first.Token, again.Token)
+	require.EqualValues(t, 10_000, again.RemainingMs, "a repeat has to get its full time")
 
-	if !granted {
-		t.Fatal("same owner should be allowed to refresh its own hold")
-	}
-	if !first.Token.Equal(second.Token) {
-		t.Errorf("refreshing should keep the token: %s then %s", first.Token, second.Token)
-	}
-	if second.ExpiresAtMs <= first.ExpiresAtMs {
-		t.Error("refresh should push the expiry out")
-	}
+	// Every new acquisition has a token of its own.
+	_, released, _ := tbl.release("k", first.Token)
+	require.True(t, released)
+	next, granted, _ := tbl.tryAcquire("k", c.owner, 10*time.Second)
+	require.True(t, granted)
+	require.True(t, next.Token.After(first.Token))
+	// And the first is over, for a repeat that comes late.
+	tbl.release("k", next.Token)
+	_, granted, reason := tbl.acquireAs("k", c, 10*time.Second)
+	require.False(t, granted)
+	require.Equal(t, reasonCancelled, reason)
 }
 
 func TestTableExtend(t *testing.T) {
@@ -543,7 +602,7 @@ func TestTableReleaseByOwner(t *testing.T) {
 	tbl.tryAcquire("a2", a, 5*time.Second)
 	tbl.tryAcquire("b1", b, 5*time.Second)
 
-	tombs := tbl.releaseByOwner(a)
+	tombs := tbl.releaseHeldBy(a, tbl.heldBy(a), 0)
 	if len(tombs) != 2 {
 		t.Fatalf("expected 2 tombstones, got %d", len(tombs))
 	}
@@ -723,29 +782,37 @@ func TestMergeNewGrantBeatsOldTombstone(t *testing.T) {
 	}
 }
 
-// Rule 3: equal token, both held, the later expiry wins — extends serialize at
-// the leader, so its deadlines compare without cross-node clocks.
-func TestMergeExtendsTakeLaterExpiry(t *testing.T) {
+// Rule 3: equal token, both held, the later version wins, and never makes the
+// lock shorter.
+func TestMergeExtendsTakeLaterVersion(t *testing.T) {
 	tbl := newTable(30 * time.Second)
 	defer tbl.close()
 	serve(tbl, 1)
 
 	owner := gossip.NodeID(uuid.New())
 	tok := Token{Term: 1, Counter: 1}
-	tbl.applyEntry(wireGrant("k", tok, owner, 10*time.Second))
-
-	tbl.applyEntry(wireGrant("k", tok, owner, 60*time.Second))
-	_, _, _, ms, _ := tbl.query("k")
-	if ms < 50_000 {
-		t.Errorf("the later expiry must win, remaining %dms", ms)
+	grant := func(version Token, ttl time.Duration) {
+		w := wireGrant("k", tok, owner, ttl)
+		w.Version = version
+		tbl.applyEntry(w)
+	}
+	remaining := func() int64 {
+		_, _, _, ms, _ := tbl.query("k")
+		return ms
 	}
 
-	// And a stale earlier expiry arriving late must not shorten it.
-	tbl.applyEntry(wireGrant("k", tok, owner, 10*time.Second))
-	_, _, _, ms, _ = tbl.query("k")
-	if ms < 50_000 {
-		t.Errorf("a late short extend must not shorten the lease, remaining %dms", ms)
-	}
+	grant(tok, 10*time.Second)
+	grant(Token{Term: 1, Counter: 4}, 60*time.Second)
+	require.Greater(t, remaining(), int64(50_000))
+	// An earlier state arriving late.
+	grant(Token{Term: 1, Counter: 3}, 10*time.Second)
+	require.Greater(t, remaining(), int64(50_000))
+	// The same one, which was longer under way: nothing is gained by hearing it again.
+	grant(Token{Term: 1, Counter: 4}, 70*time.Second)
+	require.LessOrEqual(t, remaining(), int64(60_000))
+	// An extend by the next leader, that has not seen as many as its predecessor made.
+	grant(Token{Term: 2, Counter: 1}, 90*time.Second)
+	require.Greater(t, remaining(), int64(80_000))
 }
 
 // The local counter advances past recovered tokens of the current term so
@@ -808,17 +875,17 @@ func TestTombstoneGC(t *testing.T) {
 		t.Fatalf("tombstone must be retained, have %d entries", n)
 	}
 
-	// Still retained just inside the MaxTTL bound.
-	setNow(tbl, func() time.Time { return now.Add(29 * time.Second) })
+	// Still retained just inside the bound.
+	setNow(tbl, func() time.Time { return now.Add(39 * time.Second) })
 	tbl.reap()
 	if n := tbl.entryCount(); n != 1 {
-		t.Fatalf("tombstone must be kept until release+MaxTTL, dropped to %d entries", n)
+		t.Fatalf("tombstone must be kept until release+MaxTTL+grace, dropped to %d entries", n)
 	}
 
-	setNow(tbl, func() time.Time { return now.Add(31 * time.Second) })
+	setNow(tbl, func() time.Time { return now.Add(41 * time.Second) })
 	tbl.reap()
 	if n := tbl.entryCount(); n != 0 {
-		t.Errorf("tombstone past release+MaxTTL must be collected, %d remain", n)
+		t.Errorf("tombstone past release+MaxTTL+grace must be collected, %d remain", n)
 	}
 }
 
@@ -966,8 +1033,9 @@ func TestPoolRefusesWhileRecovering(t *testing.T) {
 	defer p.Close()
 
 	// Recovery may already have completed (no peers, so it is instant); force
-	// the unrecovered state deterministically.
-	p.tbl.assumeLeadership(3)
+	// the unrecovered state deterministically, at the term the node leads at.
+	waitFor(t, 2*time.Second, p.tbl.servingNow)
+	p.tbl.relinquishLeadership()
 
 	err := classifyDenial(reasonRecovering)
 	if _, err2 := p.TryAcquire("k", 5*time.Second); !errors.Is(err2, ErrWarmingUp) {
@@ -1118,25 +1186,41 @@ func TestLockExtendAfterReleaseFails(t *testing.T) {
 	}
 }
 
-func TestPoolReentrantAcquireSameNode(t *testing.T) {
-	p, _, c := newLeaderPool(t, &Config{Name: "p", MinTTL: time.Second, MaxTTL: time.Minute})
+// Locks exclude callers on one node from each other, not only nodes.
+func TestPoolExcludesCallersOnTheSameNode(t *testing.T) {
+	p, _, c := newLeaderPool(t, &Config{Name: "p", MinTTL: time.Second, MaxTTL: time.Minute, RetryInterval: time.Millisecond})
 	defer c.Stop()
 	defer p.Close()
 
-	// Ownership is per-node, so the same node taking the key twice succeeds and
-	// gets the same token. This is documented behaviour, asserted so it cannot
-	// change silently.
 	a, err := p.TryAcquire("k", 5*time.Second)
-	if err != nil {
-		t.Fatalf("first acquire failed: %v", err)
+	require.NoError(t, err)
+	_, err = p.TryAcquire("k", 5*time.Second)
+	require.ErrorIs(t, err, ErrLockNotAcquired)
+
+	var inside, worst, total atomic.Int32
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lk, err := p.Acquire(context.Background(), "k", 5*time.Second)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			worst.Store(max(worst.Load(), inside.Add(1)))
+			total.Add(1)
+			time.Sleep(time.Millisecond)
+			inside.Add(-1)
+			lk.Release()
+		}()
 	}
-	b, err := p.TryAcquire("k", 5*time.Second)
-	if err != nil {
-		t.Fatalf("re-entrant acquire on the same node should succeed: %v", err)
-	}
-	if !a.Token().Equal(b.Token()) {
-		t.Errorf("re-entrant acquire should return the same token: %s vs %s", a.Token(), b.Token())
-	}
+	time.Sleep(20 * time.Millisecond)
+	require.Zero(t, total.Load())
+	require.NoError(t, a.Release())
+	wg.Wait()
+	require.EqualValues(t, 1, worst.Load())
+	require.EqualValues(t, 20, total.Load())
 }
 
 // A pool whose W exceeds the group size must still work — the leader's own

@@ -24,13 +24,13 @@ go run . --web-port=8082 --peers=ws://127.0.0.1:8080/,ws://127.0.0.1:8081/,ws://
 
 | Command | Description |
 |---------|-------------|
-| `lock <key> <ttl_seconds>` | Acquire (blocks up to 10s) |
+| `lock <key> <ttl_seconds>` | Acquire (blocks up to 10s, also when this node holds it) |
 | `trylock <key> <ttl_seconds>` | Non-blocking acquire |
 | `unlock <key>` | Release a held lock |
 | `extend <key> <ttl_seconds>` | Refresh TTL |
 | `query <key>` | Check who holds a key |
 | `locks` | Show locally held locks |
-| `leader` | Show current leader / warm-up state |
+| `leader` | Show current leader / recovery state |
 | `peers` | Show cluster members |
 
 ## Example Session
@@ -38,7 +38,7 @@ go run . --web-port=8082 --peers=ws://127.0.0.1:8080/,ws://127.0.0.1:8081/,ws://
 Node 1:
 ```
 > trylock deploy 30
-Acquired: key=deploy token=1.1
+Acquired: key=deploy token=1798364549620.1
 ```
 
 Node 2:
@@ -47,7 +47,7 @@ Node 2:
 Not acquired: lock: not acquired
 
 > query deploy
-'deploy': owner=0196042b-... token=1.1 remaining=27.4s
+'deploy': owner=0196042b-... token=1798364549620.1 remaining=27.4s
 ```
 
 Node 1:
@@ -59,5 +59,5 @@ Released: deploy
 Node 2:
 ```
 > trylock deploy 30
-Acquired: key=deploy token=1.2
+Acquired: key=deploy token=1798364549620.2
 ```

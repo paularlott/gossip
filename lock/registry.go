@@ -3,7 +3,6 @@ package lock
 import (
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/paularlott/gossip"
 )
@@ -35,17 +34,23 @@ func getOrCreateRegistry(cluster *gossip.Cluster) *registry {
 		cluster: cluster,
 	}
 
-	must := func(t gossip.MessageType, h gossip.ReplyHandler, what string) {
-		if err := cluster.HandleFuncWithReply(t, h); err != nil {
+	must := func(err error, what string) {
+		if err != nil {
 			panic(fmt.Sprintf("lock: failed to register %s handler: %v", what, err))
 		}
 	}
-	must(lockAcquireMsg, r.handleAcquire, "acquire")
-	must(lockReleaseMsg, r.handleRelease, "release")
-	must(lockExtendMsg, r.handleExtend, "extend")
-	must(lockQueryMsg, r.handleQuery, "query")
-	must(lockReplicaPushMsg, r.handleReplicaPush, "replica push")
-	must(lockStateQueryMsg, r.handleStateQuery, "state query")
+	// Those that wait for replicas answer from a goroutine of their own. On an
+	// incoming worker they would hold up everything else this node is sent: with
+	// all the workers waiting it could not vote, nor acknowledge what the leader
+	// of another pool waits for in the same way.
+	must(cluster.HandleFuncWithDeferredReply(lockAcquireMsg, r.handleAcquire), "acquire")
+	must(cluster.HandleFuncWithDeferredReply(lockReleaseMsg, r.handleRelease), "release")
+	must(cluster.HandleFuncWithDeferredReply(lockExtendMsg, r.handleExtend), "extend")
+	must(cluster.HandleFuncWithDeferredReply(lockCancelMsg, r.handleCancel), "cancel")
+	must(cluster.HandleFuncWithReply(lockQueryMsg, r.handleQuery), "query")
+	must(cluster.HandleFuncWithReply(lockReplicaPushMsg, r.handleReplicaPush), "replica push")
+	must(cluster.HandleFuncWithReply(lockStateQueryMsg, r.handleStateQuery), "state query")
+
 	if err := cluster.HandleFunc(lockReplicaGossip, r.handleReplicaGossip); err != nil {
 		panic(fmt.Sprintf("lock: failed to register replica gossip handler: %v", err))
 	}
@@ -85,6 +90,7 @@ func (r *registry) unregisterPool(name string) {
 	r.cluster.UnregisterMessageType(lockAcquireMsg)
 	r.cluster.UnregisterMessageType(lockReleaseMsg)
 	r.cluster.UnregisterMessageType(lockExtendMsg)
+	r.cluster.UnregisterMessageType(lockCancelMsg)
 	r.cluster.UnregisterMessageType(lockQueryMsg)
 	r.cluster.UnregisterMessageType(lockReplicaPushMsg)
 	r.cluster.UnregisterMessageType(lockReplicaGossip)
@@ -99,117 +105,70 @@ func (r *registry) getPool(name string) *Pool {
 	return r.pools[name]
 }
 
-// leaderPool resolves a pool by name and reports whether this node can serve
-// requests for it right now. A node that is leader but still recovering replica
-// state is reported separately: the truth about held locks is not yet known, so
-// requests must be refused as transient rather than answered from an incomplete
-// table.
-func (r *registry) leaderPool(name string) (p *Pool, serving bool, recovering bool) {
-	p = r.getPool(name)
-	if p == nil || !p.leadership.IsLeader() {
-		return nil, false, false
+// serveAside replies with what answer returns, from a goroutine of its own, or
+// with refused when there is no pool to serve the request.
+func serveAside(p *Pool, reply gossip.Replier, refused any, answer func() any) {
+	if p == nil || !p.spawn(func() { reply.Reply(answer(), nil) }) {
+		reply.Reply(refused, nil)
 	}
-	if !p.tbl.servingNow() {
-		return p, false, true
-	}
-	return p, true, false
 }
 
-func (r *registry) handleAcquire(sender *gossip.Node, packet *gossip.Packet) (interface{}, error) {
+func (r *registry) handleAcquire(sender *gossip.Node, packet *gossip.Packet, reply gossip.Replier) {
 	var req acquireRequest
 	if err := packet.Unmarshal(&req); err != nil {
-		return nil, err
+		reply.Reply(nil, err)
+		return
 	}
-
-	p, serving, recovering := r.leaderPool(req.PoolName)
-	if p == nil {
-		return &acquireResponse{Granted: false, Reason: reasonNotLeader}, nil
-	}
-	if recovering {
-		return &acquireResponse{Granted: false, Reason: reasonRecovering}, nil
-	}
-	if !serving {
-		return &acquireResponse{Granted: false, Reason: reasonNotLeader}, nil
-	}
-
-	ttl := time.Duration(req.TTLMs) * time.Millisecond
-	if err := p.validateTTL(ttl); err != nil {
-		return &acquireResponse{Granted: false, Reason: err.Error()}, nil
-	}
-	ent, granted, reason := p.tbl.tryAcquire(req.Key, req.RequesterID, ttl)
-	if !granted {
-		return &acquireResponse{Granted: false, Reason: reason}, nil
-	}
-
-	if err := p.replicateEntry(ent); err != nil {
-		p.compensate(ent)
-		return &acquireResponse{Granted: false, Reason: reasonWriteQuorum}, nil
-	}
-
-	return &acquireResponse{Granted: true, Token: ent.Token}, nil
+	p := r.getPool(req.PoolName)
+	serveAside(p, reply, &acquireResponse{Reason: reasonNotLeader}, func() any {
+		if err := p.validateTTL(req.TTL); err != nil {
+			return &acquireResponse{Reason: err.Error()}
+		}
+		c := claim{owner: req.RequesterID, incarnation: req.Incarnation, id: req.AcquireID}
+		token, unsure, reason := p.leadAcquire(req.Key, c, req.TTL)
+		return &acquireResponse{Granted: reason == "", Token: token, Reason: reason, Unsure: unsure}
+	})
 }
 
-func (r *registry) handleRelease(sender *gossip.Node, packet *gossip.Packet) (interface{}, error) {
+func (r *registry) handleRelease(sender *gossip.Node, packet *gossip.Packet, reply gossip.Replier) {
 	var req releaseRequest
 	if err := packet.Unmarshal(&req); err != nil {
-		return nil, err
+		reply.Reply(nil, err)
+		return
 	}
-
-	p, serving, recovering := r.leaderPool(req.PoolName)
-	if p == nil {
-		return &releaseResponse{Released: false, Reason: reasonNotLeader}, nil
-	}
-	if recovering {
-		return &releaseResponse{Released: false, Reason: reasonRecovering}, nil
-	}
-	if !serving {
-		return &releaseResponse{Released: false, Reason: reasonNotLeader}, nil
-	}
-
-	tomb, released, reason := p.tbl.release(req.Key, req.Token)
-	if !released {
-		return &releaseResponse{Released: false, Reason: reason}, nil
-	}
-	if !tomb.Token.IsZero() {
-		if err := p.replicateEntry(tomb); err != nil {
-			// The tombstone exists locally and wherever it did land; report
-			// so the caller knows it was not made durable.
-			return &releaseResponse{Released: false, Reason: reasonWriteQuorum}, nil
-		}
-	}
-	return &releaseResponse{Released: true}, nil
+	p := r.getPool(req.PoolName)
+	serveAside(p, reply, &releaseResponse{Reason: reasonNotLeader}, func() any {
+		reason := p.leadRelease(req.Key, req.Token)
+		return &releaseResponse{Released: reason == "", Reason: reason}
+	})
 }
 
-func (r *registry) handleExtend(sender *gossip.Node, packet *gossip.Packet) (interface{}, error) {
+func (r *registry) handleExtend(sender *gossip.Node, packet *gossip.Packet, reply gossip.Replier) {
 	var req extendRequest
 	if err := packet.Unmarshal(&req); err != nil {
-		return nil, err
+		reply.Reply(nil, err)
+		return
 	}
+	p := r.getPool(req.PoolName)
+	serveAside(p, reply, &extendResponse{Reason: reasonNotLeader}, func() any {
+		if err := p.validateTTL(req.TTL); err != nil {
+			return &extendResponse{Reason: err.Error()}
+		}
+		reason := p.leadExtend(req.Key, req.Token, req.TTL)
+		return &extendResponse{Extended: reason == "", Reason: reason}
+	})
+}
 
-	p, serving, recovering := r.leaderPool(req.PoolName)
-	if p == nil {
-		return &extendResponse{Extended: false, Reason: reasonNotLeader}, nil
+func (r *registry) handleCancel(sender *gossip.Node, packet *gossip.Packet, reply gossip.Replier) {
+	var req cancelRequest
+	if err := packet.Unmarshal(&req); err != nil {
+		reply.Reply(nil, err)
+		return
 	}
-	if recovering {
-		return &extendResponse{Extended: false, Reason: reasonRecovering}, nil
-	}
-	if !serving {
-		return &extendResponse{Extended: false, Reason: reasonNotLeader}, nil
-	}
-
-	ttl := time.Duration(req.TTLMs) * time.Millisecond
-	if err := p.validateTTL(ttl); err != nil {
-		return &extendResponse{Extended: false, Reason: err.Error()}, nil
-	}
-	ent, extended, reason := p.tbl.extend(req.Key, req.Token, ttl)
-	if !extended {
-		return &extendResponse{Extended: false, Reason: reason}, nil
-	}
-
-	if err := p.replicateEntry(ent); err != nil {
-		return &extendResponse{Extended: false, Reason: reasonWriteQuorum}, nil
-	}
-	return &extendResponse{Extended: true}, nil
+	p := r.getPool(req.PoolName)
+	serveAside(p, reply, &cancelResponse{Reason: reasonNotLeader}, func() any {
+		return &cancelResponse{Reason: p.leadCancel(req.Items)}
+	})
 }
 
 func (r *registry) handleQuery(sender *gossip.Node, packet *gossip.Packet) (interface{}, error) {
@@ -218,26 +177,27 @@ func (r *registry) handleQuery(sender *gossip.Node, packet *gossip.Packet) (inte
 		return nil, err
 	}
 
-	p, serving, recovering := r.leaderPool(req.PoolName)
+	p := r.getPool(req.PoolName)
 	if p == nil {
-		return &queryResponse{Held: false, Reason: reasonNotLeader}, nil
+		return &queryResponse{Reason: reasonNotLeader}, nil
 	}
-	if recovering {
-		return &queryResponse{Held: false, Reason: reasonRecovering}, nil
+	term, ok := p.leading()
+	if !ok {
+		return &queryResponse{Reason: reasonNotLeader}, nil
 	}
-	if !serving {
-		return &queryResponse{Held: false, Reason: reasonNotLeader}, nil
-	}
-
 	held, owner, tok, ms, ready := p.tbl.query(req.Key)
+	if !p.stillLeading(term) {
+		return &queryResponse{Reason: reasonNotLeader}, nil // the answer may be out of date
+	}
 	if !ready {
-		return &queryResponse{Held: false, Reason: reasonRecovering}, nil
+		return &queryResponse{Reason: reasonRecovering}, nil
 	}
 	return &queryResponse{Held: held, Owner: owner, Token: tok, TTLMs: ms}, nil
 }
 
-// handleReplicaPush applies durable writes from the leader. Accepted whether
-// or not this node considers itself leader — replicas hold state at all times.
+// handleReplicaPush applies durable writes from the leader. Replicas hold state
+// at all times, whoever leads, but a leader known to have been replaced is
+// refused.
 func (r *registry) handleReplicaPush(sender *gossip.Node, packet *gossip.Packet) (interface{}, error) {
 	var req replicaPush
 	if err := packet.Unmarshal(&req); err != nil {
@@ -245,11 +205,13 @@ func (r *registry) handleReplicaPush(sender *gossip.Node, packet *gossip.Packet)
 	}
 
 	p := r.getPool(req.PoolName)
-	if p == nil {
+	if p == nil || req.Term < p.leadership.Term() {
 		return &replicaAck{Applied: false}, nil
 	}
 
-	p.tbl.applyAll(req.Entries)
+	p.figures.learn(p.figuresKept(), req.Figure)
+	p.merge(req.Entries)
+	p.hurryCatchUp()
 	return &replicaAck{Applied: true}, nil
 }
 
@@ -262,14 +224,13 @@ func (r *registry) handleReplicaGossip(sender *gossip.Node, packet *gossip.Packe
 	}
 
 	if p := r.getPool(msg.PoolName); p != nil {
-		p.tbl.applyAll(msg.Entries)
+		p.merge(msg.Entries)
 	}
 	return nil
 }
 
-// handleStateQuery answers a newly elected leader's recovery query with this
-// node's current replica view, tombstones included — they are what stop a
-// released grant being resurrected by a node that never saw the release.
+// handleStateQuery answers a recovering leader, or a node catching up, with this
+// node's current replica view, a page at a time.
 func (r *registry) handleStateQuery(sender *gossip.Node, packet *gossip.Packet) (interface{}, error) {
 	var req stateQueryRequest
 	if err := packet.Unmarshal(&req); err != nil {
@@ -281,5 +242,11 @@ func (r *registry) handleStateQuery(sender *gossip.Node, packet *gossip.Packet) 
 		return &stateQueryResponse{}, nil
 	}
 
-	return &stateQueryResponse{Entries: p.tbl.snapshot()}, nil
+	p.figures.learn(p.figuresKept(), req.Figure)
+	if sender != nil {
+		p.noteFigures(sender.ID)
+	} else {
+		p.noteFigures()
+	}
+	return p.answerState(req.From), nil
 }

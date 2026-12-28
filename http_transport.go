@@ -32,6 +32,7 @@ type HTTPTransport struct {
 	logger        logger.Logger
 	packetChannel chan *Packet
 	client        *http.Client
+	dedicated     *http.Client // for WithDedicatedConnection
 
 	// ctx is the parent context for outbound requests. It defaults to
 	// context.Background and is replaced with the cluster's shutdown context
@@ -65,20 +66,22 @@ func NewHTTPTransport(config *Config) *HTTPTransport {
 		}
 	}
 
-	transport := &http.Transport{
-		DialContext:           dial,
-		TLSHandshakeTimeout:   timeout,          // TLS handshake timeout
-		ResponseHeaderTimeout: timeout,          // Time to receive response headers
-		ExpectContinueTimeout: 1 * time.Second,  // Time to wait for 100-continue
-		IdleConnTimeout:       90 * time.Second, // How long idle connections stay open
-		MaxIdleConns:          100,              // Max idle connections across all hosts
-		MaxIdleConnsPerHost:   10,               // Max idle connections per host
-		MaxConnsPerHost:       50,               // Max total connections per host
-		DisableKeepAlives:     false,            // Enable connection reuse
-		ForceAttemptHTTP2:     true,             // Multiplex in-flight requests when TLS is used
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: config.InsecureSkipVerify,
-		},
+	newClient := func() *http.Client {
+		return &http.Client{Transport: &http.Transport{
+			DialContext:           dial,
+			TLSHandshakeTimeout:   timeout,          // TLS handshake timeout
+			ResponseHeaderTimeout: timeout,          // Time to receive response headers
+			ExpectContinueTimeout: 1 * time.Second,  // Time to wait for 100-continue
+			IdleConnTimeout:       90 * time.Second, // How long idle connections stay open
+			MaxIdleConns:          100,              // Max idle connections across all hosts
+			MaxIdleConnsPerHost:   10,               // Max idle connections per host
+			MaxConnsPerHost:       50,               // Max total connections per host
+			DisableKeepAlives:     false,            // Enable connection reuse
+			ForceAttemptHTTP2:     true,             // Multiplex in-flight requests when TLS is used
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: config.InsecureSkipVerify,
+			},
+		}}
 	}
 
 	// Create logger with transport group
@@ -93,10 +96,9 @@ func NewHTTPTransport(config *Config) *HTTPTransport {
 		config:        config,
 		logger:        lgr,
 		packetChannel: make(chan *Packet, config.IncomingPacketQueueDepth),
-		client: &http.Client{
-			Transport: transport,
-		},
-		ctx: context.Background(),
+		client:        newClient(),
+		dedicated:     newClient(),
+		ctx:           context.Background(),
 	}
 }
 
@@ -152,7 +154,11 @@ func (ht *HTTPTransport) sendRequest(ctx context.Context, node *Node, packet *Pa
 		req.Header.Set("Authorization", "Bearer "+ht.config.BearerToken)
 	}
 
-	resp, err := ht.client.Do(req)
+	client := ht.client
+	if dedicatedConnection(ctx) {
+		client = ht.dedicated
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		cancel()
 		node.ClearAddress()

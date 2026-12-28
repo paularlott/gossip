@@ -22,9 +22,9 @@ This flexible architecture supports the development of resilient distributed sys
 - **Version Checking**: Application and protocol version compatibility verification
 - **Direct Streams**: Node-to-node replies of any size for bulk data such as files or state transfers, over the socket and HTTP transports
 - **Automatic Transport Selection**: UDP will be used wherever possible, however if the packet exceeds the MTU size, TCP will be used instead
-- **[Distributed Locks](lock/)**: Advisory distributed locks backed by leader election, with fencing tokens and automatic failover
+- **[Distributed Locks](lock/)**: Advisory distributed locks backed by leader election, held by a majority of nodes, with fencing tokens and automatic failover
 - **[Replicated KV Store](kv/)**: Leaderless, eventually-consistent key-value store with deterministic LWW merges, tombstoned deletes, TTLs, ack'd writes, and cluster- or group-scoped replication
-- **[Leader Election](leader/)**: Quorum-based leader election with adaptive baseline and split-brain protection
+- **[Leader Election](leader/)**: Leader election by majority vote with leases, kept in memory, with an adaptive quorum baseline and split-brain protection
 
 ## Installation
 
@@ -168,8 +168,8 @@ config.Logger = logger.NewNullLogger()                 // Default: no logging
 config.StreamIdleTimeout = 30 * time.Second  // How long a stream may wait for its next frame
 
 // Request/response connection reuse (socket transport, Unix platforms)
-config.TCPPoolSize = 16                      // Idle connections kept per peer; 0 dials for every request
-config.TCPIdleTimeout = 60 * time.Second     // Server closes idle connections after this; clients reuse for half of it
+config.TCPPoolSize = 16                      // Idle connections kept per peer (more for a few seconds after a burst); 0 dials for every request
+config.TCPIdleTimeout = 60 * time.Second     // Server closes idle connections after this; clients close theirs after half of it
 ```
 
 `SendToWithResponse` reuses TCP connections per peer instead of dialing for every request, which avoids exhausting
