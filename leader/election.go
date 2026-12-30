@@ -90,6 +90,7 @@ type LeaderElection struct {
 	eventHandlers *leaderEventHandlers
 	nodeGroup     *gossip.NodeGroup
 	stateHandler  gossip.HandlerID
+	observing     sync.Mutex // held while the node list is taken into baseline and members
 	baseline      *baseline.Tracker
 	members       members
 	stability     time.Duration       // StabilityPeriod or what is derived for it
@@ -1154,7 +1155,8 @@ func (le *LeaderElection) handleNodeStateChange(node *gossip.Node, prevState gos
 		le.wasEligibleForBaseline(node, prevState) {
 		before := le.baseline.Size()
 		le.members.leave(node.ID)
-		if le.baseline.NoteGracefulDeparture(node.ID) {
+		left := slices.DeleteFunc(slices.Clone(le.getEligibleNodes()), func(n *gossip.Node) bool { return n.ID == node.ID })
+		if le.baseline.NoteGracefulDeparture(node.ID, len(left)) {
 			if after := le.baseline.Size(); after < before {
 				le.cluster.Logger().Info("node left gracefully; quorum baseline reduced",
 					"node_id", node.ID.String(),
@@ -1303,7 +1305,7 @@ func (le *LeaderElection) WriteQuorum() int {
 //
 // Returns true if the local node discounted it. Use ForgetNodeLocal to apply the
 // change only here. In either form, only nodes this cluster knows about can be
-// forgotten: unknown IDs are rejected rather than decremented.
+// forgotten: unknown IDs are rejected, and lower nothing.
 func (le *LeaderElection) ForgetNode(id gossip.NodeID) bool {
 	if id == le.cluster.LocalNode().ID {
 		return false // a node cannot forget itself, and peers must not be told to
@@ -1323,10 +1325,11 @@ func (le *LeaderElection) ForgetNode(id gossip.NodeID) bool {
 
 // ForgetNodeLocal applies a forget to this node only, without broadcasting.
 //
-// Only nodes this node already knows about can be forgotten: a cluster member
-// asserting an ID that was never seen must not be able to spend baseline
-// decrements, since each one lowers quorum. Unknown IDs are rejected outright,
-// whether the call originates locally or from a peer's broadcast.
+// It returns true if the node was a member here (Members), also one lost for so long that
+// it has gone from the node list. Any other, one never seen or of another group, is not
+// counted and lowers nothing: a cluster member asserting an ID that was never seen must not
+// be able to lower quorum. Nor does a member lower the baseline below the number of members
+// left, as when it had been replaced already, or was lost before this node started.
 func (le *LeaderElection) ForgetNodeLocal(id gossip.NodeID) bool {
 	if le.baseline == nil {
 		return false
@@ -1334,26 +1337,24 @@ func (le *LeaderElection) ForgetNodeLocal(id gossip.NodeID) bool {
 	if id == le.cluster.LocalNode().ID {
 		return false // a node cannot forget itself
 	}
-	if le.cluster.GetNode(id) == nil {
-		le.cluster.ForgetNode(id) // it may have been heard of
-		// Dead for longer than NodeRetentionTime it is not in the node list any more, but
-		// still a member.
-		le.members.leave(id)
-		return false // not counted here — no decrement
-	}
+	le.cluster.ForgetNode(id) // first, so that observe doesn't find it there again
 
+	le.observing.Lock()
+	left, was := le.members.leave(id)
 	before := le.baseline.Size()
-	discounted := le.baseline.Forget(id)
-	le.members.leave(id)
-	le.cluster.ForgetNode(id)
+	if was {
+		le.baseline.Forget(id, left)
+	}
+	after := le.baseline.Size()
+	le.observing.Unlock()
 
-	if discounted && le.baseline.Size() < before {
+	if after < before {
 		le.cluster.Logger().Info("node forgotten; quorum baseline reduced",
 			"node_id", id.String(),
-			"baseline", le.baseline.Size(),
+			"baseline", after,
 			"quorum", le.QuorumSize())
 	}
-	return discounted
+	return was
 }
 
 // handleForget applies a forget assertion received from a peer.

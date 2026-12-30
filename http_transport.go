@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/paularlott/gossip/compression"
 	"github.com/paularlott/logger"
 )
 
@@ -467,11 +468,11 @@ func (ht *HTTPTransport) packetToBuffer(packet *Packet, replyExpected bool) ([]b
 
 	payload := packet.Payload()
 	if ht.config.Compressor != nil && len(payload) >= ht.config.CompressMinSize {
-		compressed, cerr := ht.config.Compressor.Compress(payload)
+		compressed, smaller, cerr := compression.Try(ht.config.Compressor, payload)
 		if cerr != nil {
 			return nil, cerr
 		}
-		if len(compressed) < len(payload) {
+		if smaller {
 			flags |= compressionFlag
 			payload = compressed
 		}

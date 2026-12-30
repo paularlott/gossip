@@ -111,7 +111,7 @@ func TestGracefulDeparture(t *testing.T) {
 	b.Observe(nodes, time.Now())
 
 	for i, want := range []int{8, 7} {
-		if !b.NoteGracefulDeparture(nodes[i].ID) {
+		if !b.NoteGracefulDeparture(nodes[i].ID, 0) {
 			t.Fatalf("departure %d of an eligible node should count", i)
 		}
 		if got := b.Size(); got != want {
@@ -119,7 +119,7 @@ func TestGracefulDeparture(t *testing.T) {
 		}
 	}
 
-	if b.NoteGracefulDeparture(nodes[0].ID) {
+	if b.NoteGracefulDeparture(nodes[0].ID, 0) {
 		t.Error("the same departure must not be counted twice")
 	}
 	if got := b.Size(); got != 7 {
@@ -133,7 +133,7 @@ func TestNeverDropsBelowOne(t *testing.T) {
 	b.Observe(nodes, time.Now())
 
 	for _, n := range nodes {
-		b.NoteGracefulDeparture(n.ID)
+		b.NoteGracefulDeparture(n.ID, 0)
 	}
 	if got := b.Size(); got != 1 {
 		t.Errorf("baseline must stay at 1, got %d", got)
@@ -155,7 +155,7 @@ func TestRollingRestartDoesNotLeak(t *testing.T) {
 		target := nodes[cycle%len(nodes)]
 
 		// Announce and depart.
-		b.NoteGracefulDeparture(target.ID)
+		b.NoteGracefulDeparture(target.ID, 0)
 
 		remaining := make([]*gossip.Node, 0, len(nodes)-1)
 		for _, n := range nodes {
@@ -191,7 +191,7 @@ func TestRejoinRearmsDeparture(t *testing.T) {
 	nodes := clustertest.Nodes(5)
 	b.Observe(nodes, now)
 
-	b.NoteGracefulDeparture(nodes[0].ID)
+	b.NoteGracefulDeparture(nodes[0].ID, 0)
 	if got := b.Size(); got != 4 {
 		t.Fatalf("expected 4, got %d", got)
 	}
@@ -203,7 +203,7 @@ func TestRejoinRearmsDeparture(t *testing.T) {
 		t.Fatalf("expected recovery to 5, got %d", got)
 	}
 
-	if !b.NoteGracefulDeparture(nodes[0].ID) {
+	if !b.NoteGracefulDeparture(nodes[0].ID, 0) {
 		t.Error("a departure after a rejoin should count again")
 	}
 	if got := b.Size(); got != 4 {
@@ -228,7 +228,7 @@ func TestForgetDiscountsSilentNodes(t *testing.T) {
 
 	// The operator asserts they are gone for good.
 	for _, n := range nodes[6:] {
-		if !b.Forget(n.ID) {
+		if !b.Forget(n.ID, 0) {
 			t.Errorf("forget should discount %v", n.ID)
 		}
 	}
@@ -237,7 +237,7 @@ func TestForgetDiscountsSilentNodes(t *testing.T) {
 	}
 
 	// Forgetting twice must not double-count.
-	if b.Forget(nodes[6].ID) {
+	if b.Forget(nodes[6].ID, 0) {
 		t.Error("forgetting twice must not double-count")
 	}
 	if got := b.Size(); got != 6 {
@@ -253,7 +253,7 @@ func TestForgetAcceptsAnyID(t *testing.T) {
 	b := newTracker()
 	b.Observe(clustertest.Nodes(5), time.Now())
 
-	if !b.Forget(gossip.NodeID(uuid.New())) {
+	if !b.Forget(gossip.NodeID(uuid.New()), 0) {
 		t.Error("the tracker itself does not filter; the caller must")
 	}
 	if got := b.Size(); got != 4 {
@@ -269,8 +269,8 @@ func TestResetReDerives(t *testing.T) {
 
 	nodes := clustertest.Nodes(9)
 	b.Observe(nodes, now)
-	b.NoteGracefulDeparture(nodes[0].ID)
-	b.NoteGracefulDeparture(nodes[1].ID)
+	b.NoteGracefulDeparture(nodes[0].ID, 0)
+	b.NoteGracefulDeparture(nodes[1].ID, 0)
 	if got := b.Size(); got != 7 {
 		t.Fatalf("expected 7, got %d", got)
 	}
@@ -309,7 +309,7 @@ func TestConcurrentAccess(t *testing.T) {
 	}()
 
 	for i := range 20 {
-		b.NoteGracefulDeparture(nodes[i].ID)
+		b.NoteGracefulDeparture(nodes[i].ID, 0)
 		_ = b.DepartedCount()
 	}
 	<-done
@@ -423,14 +423,14 @@ func TestFloor(t *testing.T) {
 		b.Observe(nodes, time.Now())
 
 		// Leaves above the floor still lower the baseline...
-		b.NoteGracefulDeparture(nodes[0].ID)
-		b.NoteGracefulDeparture(nodes[1].ID)
+		b.NoteGracefulDeparture(nodes[0].ID, 0)
+		b.NoteGracefulDeparture(nodes[1].ID, 0)
 		if got := b.Size(); got != 3 {
 			t.Fatalf("expected baseline 3 after two leaves from 5, got %d", got)
 		}
 		// ...but never below it.
-		b.NoteGracefulDeparture(nodes[2].ID)
-		b.NoteGracefulDeparture(nodes[3].ID)
+		b.NoteGracefulDeparture(nodes[2].ID, 0)
+		b.NoteGracefulDeparture(nodes[3].ID, 0)
 		if got := b.Size(); got != 3 {
 			t.Fatalf("leaves dropped the pinned baseline to %d", got)
 		}
@@ -442,7 +442,7 @@ func TestFloor(t *testing.T) {
 		nodes := clustertest.Nodes(3)
 		b.Observe(nodes, time.Now())
 
-		b.Forget(nodes[0].ID)
+		b.Forget(nodes[0].ID, 0)
 		if got := b.Size(); got != 3 {
 			t.Fatalf("Forget dropped the pinned baseline to %d", got)
 		}
@@ -485,7 +485,7 @@ func TestFloor(t *testing.T) {
 			t.Fatalf("expected growth to 4, got %d", got)
 		}
 
-		b.NoteGracefulDeparture(nodes[3].ID)
+		b.NoteGracefulDeparture(nodes[3].ID, 0)
 		if got := b.Size(); got != 3 {
 			t.Fatalf("expected the baseline back at the floor (3), got %d", got)
 		}
@@ -502,4 +502,24 @@ func TestFloor(t *testing.T) {
 			t.Fatalf("Floor() = %d, want 0", got)
 		}
 	})
+}
+
+// Neither takes the baseline below the number of nodes left: then it did not have the node.
+func TestDiscountNotBelowThoseLeft(t *testing.T) {
+	for name, discount := range map[string]func(*Tracker, gossip.NodeID, int) bool{
+		"leave": (*Tracker).NoteGracefulDeparture, "forget": (*Tracker).Forget,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newTracker()
+			b.Observe(clustertest.Nodes(4), time.Now())
+			for _, step := range []struct{ left, want int }{{4, 4}, {5, 4}, {3, 3}, {3, 3}, {1, 2}} {
+				if !discount(b, gossip.NodeID(uuid.New()), step.left) {
+					t.Error("not taken note of")
+				}
+				if got := b.Size(); got != step.want {
+					t.Errorf("%d left: baseline %d, want %d", step.left, got, step.want)
+				}
+			}
+		})
+	}
 }

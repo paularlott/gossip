@@ -245,8 +245,10 @@ election.ForgetNodeLocal(deadNodeID) // this node only
 
 It discounts the node from the baseline and drops it from the local node list.
 Only nodes the cluster already knows can be forgotten — a forget naming an ID
-that was never a member is rejected, locally and on every peer, since each
-accepted forget lowers quorum. Delivery of the broadcast is best-effort gossip;
+that was never a member is rejected, locally and on every peer, as is a node of
+another group: it lowers nothing. The baseline never goes below the number of
+members that are left, so forgetting a node that has been replaced already does
+not lower it either. Delivery of the broadcast is best-effort gossip;
 a node that misses it keeps the higher baseline — the strict, safe direction.
 
 ## Diagnostics

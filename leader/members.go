@@ -29,12 +29,19 @@ func (m *members) see(id gossip.NodeID, now time.Time) {
 	m.byID[id] = true // perhaps back
 }
 
-func (m *members) leave(id gossip.NodeID) {
+// leave takes a node out. It returns how many are left, and whether the node was in.
+func (m *members) leave(id gossip.NodeID) (left int, was bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, known := m.byID[id]; known {
+	if was = m.byID[id]; was {
 		m.byID[id] = false
 	}
+	for _, in := range m.byID {
+		if in {
+			left++
+		}
+	}
+	return left, was
 }
 
 func (m *members) reset() {
@@ -57,6 +64,8 @@ func (m *members) list() (ids []gossip.NodeID, newest time.Time) {
 
 // observe takes note of who is there, for the baseline and for Members.
 func (le *LeaderElection) observe() {
+	le.observing.Lock()
+	defer le.observing.Unlock()
 	now := time.Now()
 	eligible := le.getEligibleNodes()
 	le.lock.Lock()

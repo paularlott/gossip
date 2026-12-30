@@ -194,13 +194,27 @@ func (b *Tracker) Observe(nodes []*gossip.Node, now time.Time) {
 	}
 }
 
-// noteGracefulDeparture discounts a node that announced it is leaving.
+// NoteGracefulDeparture discounts a node that announced it is leaving. left is how many
+// nodes are there without it.
 //
 // The caller must first establish that the departure is relevant to this
 // election — see wasEligibleForBaseline on LeaderElection, which decides from
 // the transition's previous state and the election's criteria rather than from
 // any cached membership. Only counted once per node.
-func (b *Tracker) NoteGracefulDeparture(id gossip.NodeID) bool {
+func (b *Tracker) NoteGracefulDeparture(id gossip.NodeID, left int) bool {
+	return b.discount(id, left)
+}
+
+// Forget discounts a node without requiring a graceful leave. Used when an
+// operator has asserted externally that a node is gone for good. left is how many
+// nodes the group has without it, those included that are lost and still counted.
+func (b *Tracker) Forget(id gossip.NodeID, left int) bool {
+	return b.discount(id, left)
+}
+
+// discount lowers the baseline by one, for a node that it had in it. It had not if there are
+// as many left as it says: the node was replaced, or left before the baseline had grown.
+func (b *Tracker) discount(id gossip.NodeID, left int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -209,34 +223,12 @@ func (b *Tracker) NoteGracefulDeparture(id gossip.NodeID) bool {
 	}
 
 	b.departed[id] = struct{}{}
-
-	if b.baseline > b.minimum() {
+	if b.baseline > max(b.minimum(), left) {
 		b.baseline--
 	}
 
 	// Reset the stability window: the cluster has just changed shape, so the
 	// current count should not immediately count as steady.
-	b.candidate = -1
-
-	return true
-}
-
-// forget discounts a node without requiring a graceful leave. Used when an
-// operator has asserted externally that a node is gone for good. The caller is
-// responsible for having established that the node is genuinely known to this
-// cluster — the tracker itself will spend the decrement on any ID, once.
-func (b *Tracker) Forget(id gossip.NodeID) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if _, already := b.departed[id]; already {
-		return false
-	}
-
-	b.departed[id] = struct{}{}
-	if b.baseline > b.minimum() {
-		b.baseline--
-	}
 	b.candidate = -1
 
 	return true

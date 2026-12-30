@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/paularlott/gossip/codec"
 	"github.com/paularlott/gossip/codec/shamaton"
+	"github.com/paularlott/gossip/compression/s2"
 	"github.com/paularlott/gossip/compression/snappy"
 	"github.com/paularlott/gossip/encryption/aes"
 	"github.com/paularlott/gossip/hlc"
@@ -31,10 +32,15 @@ func TestCodecLive(t *testing.T) {
 	setups := []struct {
 		name string
 		opts func(*Config)
+		b    func(*Config) // for the second node, after opts
 	}{
-		{"json", func(c *Config) { c.MsgCodec = codec.NewJSONCodec() }},
-		{"shamaton", func(c *Config) { c.MsgCodec = shamaton.New() }},
-		{"shamaton compressed and encrypted", func(c *Config) {
+		{name: "json", opts: func(c *Config) { c.MsgCodec = codec.NewJSONCodec() }},
+		{name: "shamaton", opts: func(c *Config) { c.MsgCodec = shamaton.New() }},
+		{name: "snappy on one and s2 on the other", opts: func(c *Config) {
+			c.MsgCodec = shamaton.New()
+			c.Compressor, c.CompressMinSize = snappy.New(), 0
+		}, b: func(c *Config) { c.Compressor = s2.New() }},
+		{name: "shamaton compressed and encrypted", opts: func(c *Config) {
 			c.MsgCodec = shamaton.New()
 			c.Compressor, c.CompressMinSize = snappy.New(), 0
 			c.Cipher, c.EncryptionKey = aes.New(), []byte("0123456789abcdef0123456789abcdef")
@@ -43,7 +49,12 @@ func TestCodecLive(t *testing.T) {
 	for _, setup := range setups {
 		t.Run(setup.name, func(t *testing.T) {
 			a := startLiveCluster(t, setup.opts, func(c *Config) { c.Tags = []string{"zone-a", "storage"} })
-			b := startLiveCluster(t, setup.opts, func(c *Config) { c.Tags = []string{"zone-b", "compute"} })
+			b := startLiveCluster(t, setup.opts, func(c *Config) {
+				c.Tags = []string{"zone-b", "compute"}
+				if setup.b != nil {
+					setup.b(c)
+				}
+			})
 			joinAndWait(t, a, b)
 			aOnB, bOnA := b.GetNode(a.LocalNode().ID), a.GetNode(b.LocalNode().ID)
 

@@ -240,3 +240,35 @@ func TestFlappingPartition(t *testing.T) {
 		}
 	}
 }
+
+// Forgetting a lost member lets the others write without it, but not on their own when it
+// had been replaced: then the bar was not up for it.
+func TestForgetLowersBarForThoseCountedOnly(t *testing.T) {
+	cfg := func() *kv.Config {
+		c := kv.DefaultConfig()
+		c.StabilityPeriod, c.ShrinkDwell = time.Hour, time.Hour // the bar only moves for Forget
+		return c
+	}
+	t.Run("lost", func(t *testing.T) {
+		nodes := build(t, harnessOpts{count: 2})
+		mustSet(t, nodes[0].store, "warm", "v")
+		nodes[1].Crash()
+		requireErr(t, nodes[0].store.Set("k", []byte("v"), 0), kv.ErrWriteQuorum)
+		require.True(t, nodes[0].store.Forget(nodes[1].ID()))
+		mustSet(t, nodes[0].store, "k", "v")
+	})
+	t.Run("replaced", func(t *testing.T) {
+		opts := harnessOpts{count: 2, storeCfg: cfg}
+		nodes := build(t, opts)
+		mustSet(t, nodes[0].store, "warm", "v")
+		lost := nodes[1].ID()
+		nodes[1].Crash()
+		blank := &node{Node: clustertest.NewNode(t, "blank"), idx: 1}
+		blank.Join(t, nodes[0].Node)
+		opts.attach(blank)
+		waitValue(t, blank.store, "warm", "v", 10*time.Second)
+		require.True(t, nodes[0].store.Forget(lost))
+		blank.Crash()
+		requireErr(t, nodes[0].store.Set("k", []byte("v"), 0), kv.ErrWriteQuorum)
+	})
+}

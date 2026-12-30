@@ -15,7 +15,7 @@ This flexible architecture supports the development of resilient distributed sys
 
 - **Multiple Transport Support**: TCP, UDP, and HTTP connections
 - **Message Security**: Optional encryption for message payloads
-- **Compression**: Configurable message compression, support for Snappy is provide by default
+- **Compression**: Configurable message compression, with support for S2 and Snappy provided
 - **Health Monitoring**: Automatic node health checking with direct and indirect pings
 - **Flexible Codec Support**: Pluggable serialization with support for multiple msgpack implementations
 - **Metadata Sharing**: Distribute custom node metadata across the cluster
@@ -357,10 +357,16 @@ config.MsgCodec = codec.NewJSONCodec()
 Similarly, compression implementations are split into sub-packages:
 
 ```go
-import "github.com/paularlott/gossip/compression/snappy"
+// S2: faster than Snappy, and smaller for messages that repeat themselves, such as lists
+import "github.com/paularlott/gossip/compression/s2"
+config.Compressor = s2.New()
 
+// Snappy: smaller for plain text
+import "github.com/paularlott/gossip/compression/snappy"
 config.Compressor = snappy.New()
 ```
+
+Nodes with either read each other's messages, so a cluster can be changed from one to the other a node at a time. A message that doesn't get smaller is sent as it is. A compressor of your own can implement `compression.TryCompressor` to say so itself.
 
 ### Examples
 

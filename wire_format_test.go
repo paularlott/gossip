@@ -2,12 +2,14 @@ package gossip
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/paularlott/gossip/codec"
 	"github.com/paularlott/gossip/codec/shamaton"
+	"github.com/paularlott/gossip/compression/s2"
 	"github.com/paularlott/gossip/compression/snappy"
 	"github.com/paularlott/gossip/encryption/aes"
 	"github.com/paularlott/gossip/hlc"
@@ -41,6 +43,8 @@ func httpWire(cfg *Config) wireFormat {
 // the reply flag, compression and (socket only: HTTP leaves encryption to TLS) encryption.
 func TestWireFormat(t *testing.T) {
 	compressible := bytes.Repeat([]byte("compressible-payload-"), 32)
+	incompressible := make([]byte, 2000)
+	rand.Read(incompressible)
 	secret := []byte("a payload that must not be readable on the wire")
 	target, tag := NodeID(uuid.New()), "route-tag"
 
@@ -59,6 +63,8 @@ func TestWireFormat(t *testing.T) {
 		{name: "optional header fields", payload: []byte("with optionals"), optional: true},
 		{name: "empty payload", payload: nil},
 		{name: "compressed", configure: func(c *Config) { c.Compressor, c.CompressMinSize = snappy.New(), 32 }, payload: compressible, compress: true},
+		{name: "compressed with s2", configure: func(c *Config) { c.Compressor, c.CompressMinSize = s2.New(), 32 }, payload: compressible, compress: true},
+		{name: "random data with s2", configure: func(c *Config) { c.Compressor, c.CompressMinSize = s2.New(), 32 }, payload: incompressible},
 		{name: "below the compression threshold", configure: func(c *Config) { c.Compressor, c.CompressMinSize = snappy.New(), 1024 }, payload: []byte("tiny")},
 		{name: "encrypted", configure: func(c *Config) { c.Cipher, c.EncryptionKey = aes.New(), bytes.Repeat([]byte("k"), 32) },
 			payload: secret, socket: true, encrypted: true},

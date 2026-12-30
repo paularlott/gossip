@@ -134,7 +134,7 @@ func TestBaselineDrainKeepsQuorumSafe(t *testing.T) {
 		}
 
 		// Drain one more node.
-		b.NoteGracefulDeparture(nodes[i].ID)
+		b.NoteGracefulDeparture(nodes[i].ID, 0)
 		live--
 		now = now.Add(stability + time.Millisecond)
 		b.Observe(nodes[i+1:], now)
@@ -283,8 +283,8 @@ func TestResetQuorumBaseline(t *testing.T) {
 	le := &LeaderElection{config: &Config{}, baseline: baseline.New(stability, longDwell, false, nil)}
 	nodes := clustertest.Nodes(5)
 	le.baseline.Observe(nodes, time.Now())
-	le.baseline.Forget(nodes[3].ID)
-	le.baseline.Forget(nodes[4].ID)
+	le.baseline.Forget(nodes[3].ID, 4)
+	le.baseline.Forget(nodes[4].ID, 3)
 	if got := le.BaselineSize(); got != 3 {
 		t.Fatalf("expected 3 after forgetting two, got %d", got)
 	}

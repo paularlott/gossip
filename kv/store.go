@@ -349,8 +349,15 @@ func (s *Store) Sync() bool {
 // leave — the operator's external assertion that the node is gone for good,
 // mirroring Cluster.ForgetNode. Local view only: peers keep their own (more
 // conservative) bars until they forget the node themselves or see it leave.
+// The bar never goes below the number of members left, dead ones included.
 func (s *Store) Forget(id gossip.NodeID) bool {
-	return s.mark.Forget(id)
+	s.viewMu.Lock()
+	left := len(s.viewIDs)
+	if _, member := s.viewIDs[id]; member {
+		left--
+	}
+	s.viewMu.Unlock()
+	return s.mark.Forget(id, left)
 }
 
 // compensate undoes a local write whose replication fell short: the fresh
@@ -631,7 +638,7 @@ func (s *Store) handleNodeStateChange(node *gossip.Node, prevState gossip.NodeSt
 	}
 
 	if node.GetObservedState() == gossip.NodeLeaving && wasMember {
-		s.mark.NoteGracefulDeparture(node.ID)
+		s.mark.NoteGracefulDeparture(node.ID, len(nodes))
 		s.observe(nodes)
 	}
 }

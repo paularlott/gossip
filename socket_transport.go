@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/paularlott/gossip/compression"
 	"github.com/paularlott/logger"
 )
 
@@ -909,13 +910,11 @@ func (st *SocketTransport) encode(packet *Packet, replyExpected, stream, keyed b
 	var compressedData []byte
 	isCompressed := false
 	if st.config.Compressor != nil && len(packet.Payload()) >= st.config.CompressMinSize {
-		compressedData, err = st.config.Compressor.Compress(packet.Payload())
+		compressedData, isCompressed, err = compression.Try(st.config.Compressor, packet.Payload())
 		if err != nil {
 			return nil, err
 		}
-
-		if len(compressedData) < len(packet.Payload()) {
-			isCompressed = true
+		if isCompressed {
 			headerSize |= compressionFlag
 		}
 	}
